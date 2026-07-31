@@ -75,8 +75,10 @@ from common.chat_history import (
     HistoryUnavailableError,
     TraceEnvelope,
     create_admin_history_repository,
+    create_history_connection,
     create_history_repository,
 )
+from common.chat_history.memory import bound_turns
 from common.chat_history.models import epoch_now
 from common.chat_history.redaction import build_trace_steps
 from common.chat_history.settings import HistorySettings
@@ -134,10 +136,8 @@ def _parse_user_roles_detail(user_info: str) -> tuple[list[str], dict[str, list[
     login name was a sentinel like ``__GSQL__secret`` and the real
     identity is whoever the secret belongs to.
     """
-    global_roles: list[str] = []
-    graph_roles: dict[str, list[str]] = {}
-    current_user = ""
-    is_user_section = False
+    sections: list[dict[str, object]] = []
+    active_section: dict[str, object] | None = None
     for line in user_info.splitlines():
         line_stripped = line.lstrip()
         # Capture the leading marker (``*`` for current user, ``-`` for
@@ -151,13 +151,15 @@ def _parse_user_roles_detail(user_info: str) -> tuple[list[str], dict[str, list[
         if match:
             marker = match.group(1)
             name = match.group(2).strip()
-            if marker == "*":
-                current_user = name
-                is_user_section = True
-            else:
-                is_user_section = False
+            active_section = {
+                "current": marker == "*",
+                "name": name,
+                "global_roles": [],
+                "graph_roles": {},
+            }
+            sections.append(active_section)
             continue
-        if not is_user_section:
+        if active_section is None:
             continue
 
         line_stripped = line_stripped.strip()
@@ -167,7 +169,9 @@ def _parse_user_roles_detail(user_info: str) -> tuple[list[str], dict[str, list[
             re.IGNORECASE,
         )
         if roles_match:
-            global_roles.extend(_normalize_roles(roles_match.group(2)))
+            active_section["global_roles"] = _normalize_roles(
+                roles_match.group(2)
+            )
             continue
 
         graph_roles_match = re.match(
@@ -179,9 +183,28 @@ def _parse_user_roles_detail(user_info: str) -> tuple[list[str], dict[str, list[
             graph_name = graph_roles_match.group(1).strip()
             roles = _normalize_roles(graph_roles_match.group(2))
             if roles:
+                graph_roles = active_section["graph_roles"]
+                assert isinstance(graph_roles, dict)
                 graph_roles[graph_name] = roles
 
-    return global_roles, graph_roles, current_user
+    selected = next(
+        (section for section in sections if section["current"]),
+        None,
+    )
+    # TigerGraph 4.2 returns only the caller's own block to ordinary
+    # users and omits the superuser-only ``*`` current-user marker.  A
+    # single unmarked block is therefore unambiguous.  Multiple unmarked
+    # blocks remain unresolved so authorization still fails closed.
+    if selected is None and len(sections) == 1:
+        selected = sections[0]
+    if selected is None:
+        return [], {}, ""
+
+    global_roles = selected["global_roles"]
+    graph_roles = selected["graph_roles"]
+    assert isinstance(global_roles, list)
+    assert isinstance(graph_roles, dict)
+    return global_roles, graph_roles, str(selected["name"])
 
 
 def _parse_user_roles(user_info: str, username: str = "") -> list[str]:
@@ -461,15 +484,38 @@ def auth(usr: str, password: str, conn=None) -> tuple[list[str], TigerGraphConne
             ))
 
     try:
-        graph_list = conn.listGraphs()
-        history_graph = os.getenv(
-            "CHAT_HISTORY_GRAPH", "GraphRAGChatHistory"
+        # listGraphs() requires the global READ_SCHEMA privilege on
+        # TigerGraph 4.2.  Requiring it for every UI login would defeat
+        # the least-privilege history-user model and disclose schemas the
+        # caller cannot otherwise use.  SHOW USER is session-bound and
+        # reports the caller's graph-role assignments, so use those as the
+        # authoritative graph allow-list for ordinary users.
+        global_roles, graph_roles, _ = _get_user_role_details(usr, password)
+        history_graphs = {
+            os.getenv("CHAT_HISTORY_GRAPH", "GraphRAGChatHistoryV2"),
+            "GraphRAGChatHistory",
+        }
+        graphs = sorted(
+            graph_name
+            for graph_name in graph_roles
+            if graph_name not in history_graphs
         )
-        graphs = [
-            g["graphName"]
-            for g in graph_list
-            if "graphName" in g and g["graphName"] != history_graph
-        ]
+
+        # Global TigerGraph roles are not necessarily repeated as
+        # graph-specific assignments in SHOW USER.  Those identities are
+        # intentionally privileged and may enumerate graph schemas.
+        global_graph_roles = {
+            "superuser",
+            "globaldesigner",
+            "globalobserver",
+        }
+        if not graphs and global_graph_roles.intersection(global_roles):
+            graph_list = conn.listGraphs()
+            graphs = sorted(
+                g["graphName"]
+                for g in graph_list
+                if "graphName" in g and g["graphName"] not in history_graphs
+            )
 
     except requests.exceptions.HTTPError as e:
         raise HTTPException(
@@ -582,14 +628,43 @@ def _history_principal(
     )
 
 
+def _history_connection(
+    auth_context: tuple[list[str], HTTPBasicCredentials],
+):
+    settings = HistorySettings.from_env()
+    credentials = auth_context[1]
+    return create_history_connection(
+        graph_name=settings.graph_name,
+        token=(
+            credentials.password
+            if credentials.username == _UI_TOKEN_SENTINEL
+            else ""
+        ),
+        username=(
+            ""
+            if credentials.username == _UI_TOKEN_SENTINEL
+            else credentials.username
+        ),
+        password=(
+            ""
+            if credentials.username == _UI_TOKEN_SENTINEL
+            else credentials.password
+        ),
+        timeout_seconds=settings.timeout_seconds,
+    )
+
+
 def _history_repository(
     auth_context: tuple[list[str], HTTPBasicCredentials],
     *,
     current_graph: str | None = None,
 ):
+    settings = HistorySettings.from_env()
     return create_history_repository(
         _history_principal(auth_context),
         current_graph=current_graph,
+        connection=_history_connection(auth_context),
+        settings=settings,
     )
 
 
@@ -888,7 +963,7 @@ async def get_trace_log(
         principal = _history_principal(auth_context)
         if not principal.is_trace_reader():
             raise PermissionError("Trace access requires superuser")
-        repository = create_history_repository(principal)
+        repository = _history_repository(auth_context)
         return await repository.get_trace(message_id)
     except Exception as exc:
         if isinstance(exc, HistoryNotFoundError):
@@ -2614,7 +2689,7 @@ async def get_user_conversations(
                 status_code=403,
                 detail="Cannot list another user's conversations",
             )
-        repository = create_history_repository(principal)
+        repository = _history_repository(auth_context)
         page = await repository.list_conversations(
             graph_name=graph_name,
             cursor=cursor,
@@ -2685,9 +2760,12 @@ async def get_conversation_feedback(
     try:
         principal = _history_principal(auth_context)
         repository = (
-            create_admin_history_repository(principal)
+            create_admin_history_repository(
+                principal,
+                connection=_history_connection(auth_context),
+            )
             if principal.is_history_admin()
-            else create_history_repository(principal)
+            else _history_repository(auth_context)
         )
         page = await repository.list_feedback(cursor=cursor, limit=limit)
         if page.next_cursor:
@@ -2954,8 +3032,8 @@ async def graph_query(
     auth_context = creds
     principal = _history_principal(auth_context)
     try:
-        repository = create_history_repository(
-            principal, current_graph=graphname
+        repository = _history_repository(
+            auth_context, current_graph=graphname
         )
     except HistoryRepositoryError as exc:
         _raise_history_http(exc)
@@ -3137,8 +3215,12 @@ async def chat(
             graph_roles=ws_graph_roles,
             operational_graph=history_settings.graph_name,
         )
+        ws_auth_context = (accessible_graphs, usr_creds)
         history_repository = create_history_repository(
-            ws_principal, current_graph=graphname
+            ws_principal,
+            current_graph=graphname,
+            connection=_history_connection(ws_auth_context),
+            settings=history_settings,
         )
         ws_is_superadmin = ws_principal.is_trace_reader()
         logger.info("Authentication successful")
@@ -3299,6 +3381,11 @@ async def chat(
             # append message to history
             conversation_history.append(
                 {"query": data, "response": resp.natural_language_response}
+            )
+            conversation_history = bound_turns(
+                conversation_history,
+                max_turns=history_settings.context_max_turns,
+                token_budget=history_settings.effective_context_token_budget,
             )
     except WebSocketDisconnect as e:
         close_code = getattr(e, "code", None)

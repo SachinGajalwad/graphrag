@@ -1,0 +1,53 @@
+CREATE OR REPLACE DISTRIBUTED QUERY Chat_Cleanup_Orphans_Maintenance(
+    INT batch_size
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @parents;
+    SumAccum<INT> @@messages_deleted;
+    SumAccum<INT> @@traces_deleted;
+    SumAccum<INT> @@steps_deleted;
+    SumAccum<INT> @@terms_deleted;
+    STRING status = "forbidden";
+    IF is_granted_to_current_roles("GraphRAGChatHistoryMaintenance") THEN
+        messages = {ChatMessage.*};
+        message_parents = SELECT c
+            FROM messages:m -(MESSAGE_OF_CONVERSATION>:e)- ChatConversation:c
+            ACCUM m.@parents += 1;
+        orphan_messages = SELECT m FROM messages:m
+            WHERE m.@parents == 0 LIMIT batch_size;
+        delete_messages = SELECT m FROM orphan_messages:m POST-ACCUM
+            DELETE(m), @@messages_deleted += 1;
+
+        traces = {ChatTrace.*};
+        trace_parents = SELECT m
+            FROM traces:t -(TRACE_OF_MESSAGE>:e)- ChatMessage:m
+            ACCUM t.@parents += 1;
+        orphan_traces = SELECT t FROM traces:t
+            WHERE t.@parents == 0 LIMIT batch_size;
+        delete_traces = SELECT t FROM orphan_traces:t POST-ACCUM
+            DELETE(t), @@traces_deleted += 1;
+
+        steps = {ChatTraceStep.*};
+        step_parents = SELECT t
+            FROM steps:s -(STEP_OF_TRACE>:e)- ChatTrace:t
+            ACCUM s.@parents += 1;
+        orphan_steps = SELECT s FROM steps:s
+            WHERE s.@parents == 0 LIMIT batch_size;
+        delete_steps = SELECT s FROM orphan_steps:s POST-ACCUM
+            DELETE(s), @@steps_deleted += 1;
+
+        terms = {ChatSearchTerm.*};
+        term_messages = SELECT m
+            FROM terms:t -(TERM_HAS_MESSAGE>:e)- ChatMessage:m
+            ACCUM t.@parents += 1;
+        orphan_terms = SELECT t FROM terms:t
+            WHERE t.@parents == 0 LIMIT batch_size;
+        delete_terms = SELECT t FROM orphan_terms:t POST-ACCUM
+            DELETE(t), @@terms_deleted += 1;
+        status = "ok";
+    END;
+    PRINT status AS status;
+    PRINT @@messages_deleted AS messages_deleted;
+    PRINT @@traces_deleted AS traces_deleted;
+    PRINT @@steps_deleted AS steps_deleted;
+    PRINT @@terms_deleted AS terms_deleted;
+}

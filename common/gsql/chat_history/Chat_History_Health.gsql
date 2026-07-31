@@ -1,8 +1,6 @@
 CREATE OR REPLACE DISTRIBUTED QUERY Chat_History_Health()
-FOR GRAPH GraphRAGChatHistory SYNTAX v2 {
-    SumAccum<INT> @@users;
-    all_users = {ChatUser.*};
-    counted = SELECT u FROM all_users:u ACCUM @@users += 1;
+FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    /* Deliberately constant: the health role receives no data privilege. */
     PRINT "ok" AS status;
-    PRINT @@users AS users;
+    PRINT "GraphRAGChatHistoryV2" AS schema;
 }

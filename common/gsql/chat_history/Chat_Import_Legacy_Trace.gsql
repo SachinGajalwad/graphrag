@@ -1,0 +1,89 @@
+CREATE OR REPLACE DISTRIBUTED QUERY Chat_Import_Legacy_Trace(
+    STRING owner_role,
+    STRING scope_id,
+    STRING conversation_id,
+    STRING message_id,
+    STRING trace_id,
+    STRING request_id,
+    STRING trace_status,
+    STRING response_type,
+    DOUBLE elapsed,
+    STRING trace_json,
+    STRING provenance_json,
+    BOOL trace_truncated,
+    UINT created_at,
+    UINT expires_at,
+    STRING payload_hash,
+    STRING steps_json
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@message_count;
+    SumAccum<INT> @@trace_count;
+    STRING status = "forbidden";
+    IF is_granted_to_current_roles("GraphRAGChatHistoryMaintenance") THEN
+        messages = {ChatMessage.*};
+        message = SELECT m FROM messages:m
+            WHERE m.message_key == scope_id + ":" + message_id
+            ACCUM @@message_count += 1;
+        traces = {ChatTrace.*};
+        existing = SELECT t FROM traces:t
+            WHERE t.trace_key == scope_id + ":" + trace_id
+            ACCUM @@trace_count += 1;
+        IF @@message_count == 1 AND @@trace_count == 0 THEN
+            INSERT INTO ChatTrace VALUES (
+                scope_id + ":" + trace_id, trace_id, conversation_id,
+                message_id, owner_role, request_id, trace_status,
+                response_type, elapsed, trace_json, provenance_json,
+                trace_truncated, created_at, expires_at, payload_hash
+            );
+            INSERT INTO HAS_TRACE VALUES (
+                scope_id + ":" + message_id,
+                scope_id + ":" + trace_id
+            );
+            status = "created";
+        ELSE IF @@message_count == 1 AND @@trace_count == 1 THEN
+            replay = SELECT t FROM existing:t POST-ACCUM
+                IF t.payload_hash == payload_hash THEN
+                    status = "replayed"
+                ELSE
+                    status = "conflict"
+                END;
+        ELSE
+            status = "not_found";
+        END;
+
+        IF (status == "created" OR status == "replayed")
+           AND steps_json != "" THEN
+            JSONARRAY steps = parse_json_array(steps_json);
+            FOREACH i IN RANGE[0, steps.size() - 1] DO
+                JSONOBJECT step = steps.getJsonObject(i);
+                INSERT INTO ChatTraceStep VALUES (
+                    scope_id + ":" + step.getString("step_id"),
+                    step.getString("step_id"), trace_id, owner_role,
+                    step.getInt("ordinal"), step.getString("step_type"),
+                    step.getString("tool_name"), step.getString("status"),
+                    step.getDouble("duration"),
+                    step.getString("input_summary"),
+                    step.getString("output_summary"),
+                    step.getString("error_summary"),
+                    step.getString("depends_on_json"), created_at
+                );
+                INSERT INTO HAS_STEP VALUES (
+                    scope_id + ":" + trace_id,
+                    scope_id + ":" + step.getString("step_id")
+                );
+                IF step.getString("depends_on_json") != "" THEN
+                    JSONARRAY dependencies = parse_json_array(
+                        step.getString("depends_on_json")
+                    );
+                    FOREACH j IN RANGE[0, dependencies.size() - 1] DO
+                        INSERT INTO DEPENDS_ON VALUES (
+                            scope_id + ":" + step.getString("step_id"),
+                            scope_id + ":" + dependencies.getString(j)
+                        );
+                    END;
+                END;
+            END;
+        END;
+    END;
+    PRINT status AS status;
+}

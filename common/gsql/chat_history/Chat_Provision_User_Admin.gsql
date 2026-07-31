@@ -1,0 +1,27 @@
+CREATE OR REPLACE DISTRIBUTED QUERY Chat_Provision_User_Admin(
+    STRING principal_hash,
+    STRING owner_role,
+    STRING scope_id,
+    UINT event_time
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@existing_count;
+    STRING status = "forbidden";
+    IF is_granted_to_current_roles("GraphRAGChatHistoryAdmin")
+       OR is_granted_to_current_roles("superuser") THEN
+        users = {ChatUser.*};
+        existing = SELECT u FROM users:u
+            WHERE u.principal_hash == principal_hash
+            ACCUM @@existing_count += 1;
+        IF @@existing_count == 0 THEN
+            INSERT INTO ChatUser VALUES (
+                scope_id, principal_hash, owner_role, scope_id,
+                event_time, event_time
+            );
+            status = "created";
+        ELSE
+            status = "replayed";
+        END;
+        PRINT existing AS identity;
+    END;
+    PRINT status AS status;
+}

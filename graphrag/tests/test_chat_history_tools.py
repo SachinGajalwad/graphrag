@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from types import SimpleNamespace
 
-from tools import tool_registry
+from tools import chat_history_tools, tool_registry
 
 
 class HistoryToolSchemaTests(unittest.TestCase):
@@ -47,6 +47,76 @@ class HistoryToolSchemaTests(unittest.TestCase):
                     item["args_schema"].get("properties", {})
                 )
                 self.assertTrue(properties.isdisjoint(forbidden))
+
+    def test_request_wide_history_budget_exhausts_after_three_calls(self):
+        settings = SimpleNamespace(
+            history_tool_max_calls=3,
+            history_tool_max_messages=20,
+            history_tool_token_budget=2_000,
+        )
+        page = SimpleNamespace(
+            items=[{"conversation_id": "c1", "name": "one"}],
+            next_cursor=None,
+        )
+        repository = SimpleNamespace(
+            settings=settings,
+            list_conversations_for_agent=lambda **_: page,
+        )
+        ctx = SimpleNamespace(history_repository=repository)
+        for _ in range(3):
+            self.assertTrue(
+                chat_history_tools.list_my_conversations(ctx)["ok"]
+            )
+        exhausted = chat_history_tools.list_my_conversations(ctx)
+        self.assertFalse(exhausted["ok"])
+        self.assertEqual(
+            exhausted["error"], "history_budget_exhausted"
+        )
+
+    def test_record_budget_exhaustion_blocks_followup_tools(self):
+        settings = SimpleNamespace(
+            history_tool_max_calls=3,
+            history_tool_max_messages=1,
+            history_tool_token_budget=2_000,
+        )
+        page = SimpleNamespace(
+            items=[{"conversation_id": "c1", "name": "one"}],
+            next_cursor=None,
+        )
+        repository = SimpleNamespace(
+            settings=settings,
+            list_conversations_for_agent=lambda **_: page,
+        )
+        ctx = SimpleNamespace(history_repository=repository)
+        self.assertTrue(
+            chat_history_tools.list_my_conversations(ctx)["ok"]
+        )
+        exhausted = chat_history_tools.list_my_conversations(ctx)
+        self.assertEqual(
+            exhausted["error"], "history_budget_exhausted"
+        )
+
+    def test_oversized_result_returns_structured_budget_error(self):
+        settings = SimpleNamespace(
+            history_tool_max_calls=3,
+            history_tool_max_messages=20,
+            history_tool_token_budget=1,
+        )
+        page = SimpleNamespace(
+            items=[{"conversation_id": "c1", "name": "too large"}],
+            next_cursor=None,
+        )
+        repository = SimpleNamespace(
+            settings=settings,
+            list_conversations_for_agent=lambda **_: page,
+        )
+        result = chat_history_tools.list_my_conversations(
+            SimpleNamespace(history_repository=repository)
+        )
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["error"], "history_budget_exhausted"
+        )
 
 
 if __name__ == "__main__":

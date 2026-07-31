@@ -1,24 +1,22 @@
 CREATE OR REPLACE DISTRIBUTED QUERY Chat_Get_My_Conversation(
-    STRING principal_id,
     STRING graph_name,
     STRING conversation_id,
     UINT after_sequence,
     INT page_size
-) FOR GRAPH GraphRAGChatHistory SYNTAX v2 {
-    owner_seed = {ChatUser.*};
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@identity_count;
+    users = {ChatUser.*};
+    identity = SELECT u FROM users:u ACCUM @@identity_count += 1 LIMIT 2;
     owned = SELECT c
-        FROM owner_seed:u -(OWNS_CONVERSATION>:e)- ChatConversation:c
-        WHERE u.user_id == principal_id
+        FROM identity:u -(OWNS_CONVERSATION>:e)- ChatConversation:c
+        WHERE @@identity_count == 1
           AND c.conversation_id == conversation_id
-          AND c.graph_name == graph_name
-          AND c.status != "deleted";
-
+          AND c.graph_name == graph_name;
     rows = SELECT m
         FROM owned:c -(HAS_MESSAGE>:e)- ChatMessage:m
         WHERE m.sequence_no >= after_sequence
         ORDER BY m.sequence_no ASC, m.message_id ASC
         LIMIT page_size;
-
     PRINT owned AS conversation;
     PRINT rows AS rows;
 }

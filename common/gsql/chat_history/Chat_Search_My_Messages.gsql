@@ -1,31 +1,48 @@
+/*
+ * Owner-scoped token index search. No substring scan or whole-message seed.
+ */
 CREATE OR REPLACE DISTRIBUTED QUERY Chat_Search_My_Messages(
-    STRING principal_id,
     STRING graph_name,
-    STRING search_text,
+    SET<STRING> term_hashes,
+    INT term_count,
     UINT before_created_at,
     STRING before_id,
-    INT page_size
-) FOR GRAPH GraphRAGChatHistory SYNTAX v2 {
-    STRING pattern = "%" + lower(search_text) + "%";
-    owner_seed = {ChatUser.*};
-    owned = SELECT c
-        FROM owner_seed:u -(OWNS_CONVERSATION>:e)- ChatConversation:c
-        WHERE u.user_id == principal_id
-          AND c.graph_name == graph_name
-          AND c.status != "deleted";
+    INT page_size,
+    INT candidate_cap
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @matches;
+    SumAccum<INT> @@candidate_count;
+    BOOL truncated = false;
 
-    rows = SELECT m
-        FROM owned:c -(HAS_MESSAGE>:e)- ChatMessage:m
-        WHERE lower(m.content) LIKE pattern
+    term_seed = {ChatSearchTerm.*};
+    terms = SELECT t FROM term_seed:t
+        WHERE t.term_hash IN term_hashes;
+    candidates = SELECT m
+        FROM terms:t -(TERM_HAS_MESSAGE>:e1)- ChatMessage:m
+             -(MESSAGE_OF_CONVERSATION>:e2)- ChatConversation:c
+        WHERE c.graph_name == graph_name
           AND (
-              before_created_at == 0
-              OR m.created_at < before_created_at
+              before_created_at == 0 OR m.created_at < before_created_at
               OR (
                   m.created_at == before_created_at
                   AND m.message_id < before_id
               )
           )
         ORDER BY m.created_at DESC, m.message_id DESC
+        LIMIT candidate_cap;
+    counted = SELECT m FROM candidates:m
+        ACCUM @@candidate_count += 1;
+    matched = SELECT m
+        FROM counted:m -(MESSAGE_HAS_TERM>:e)- ChatSearchTerm:t
+        WHERE t.term_hash IN term_hashes
+        ACCUM m.@matches += 1;
+    owned = SELECT m FROM matched:m
+        WHERE m.@matches == term_count
+        ORDER BY m.created_at DESC, m.message_id DESC
         LIMIT page_size;
-    PRINT rows AS rows;
+    IF @@candidate_count >= candidate_cap THEN
+        truncated = true;
+    END;
+    PRINT owned AS rows;
+    PRINT truncated AS truncated;
 }

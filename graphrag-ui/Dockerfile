@@ -1,9 +1,12 @@
-FROM node:23.7-slim
+FROM node:23.7-slim AS build
 WORKDIR /app
 
 ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable
+
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
 
 COPY . .
 
@@ -15,9 +18,11 @@ RUN mkdir -p public && \
     echo "{\"component\":\"graphrag-ui\",\"version\":\"$(cat public/version | tr -d '\n')\",\"build_date\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" > public/version.json && \
     rm public/version
 
-RUN pnpm install
 RUN pnpm run build
-RUN pnpm i -g serve
 
+FROM nginx
 
-CMD [ "serve", "-s", "dist" ]
+COPY --from=build /app/dist /usr/share/nginx/html
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+
+EXPOSE 3000

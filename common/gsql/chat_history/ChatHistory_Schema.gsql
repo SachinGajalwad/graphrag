@@ -1,37 +1,42 @@
 /*
- * Dedicated operational graph for GraphRAG chat history and execution traces.
- *
- * The schema is intentionally local to GraphRAGChatHistory. End users are not
- * granted a role on this graph; the GraphRAG service invokes the installed
- * queries with a least-privilege service identity.
+ * Versioned operational history graph. Public UUIDs are attributes; primary
+ * IDs are opaque-scope namespaced and are never exposed by the API.
  */
 
-CREATE GRAPH GraphRAGChatHistory()
-USE GRAPH GraphRAGChatHistory
+CREATE GRAPH GraphRAGChatHistoryV2()
+USE GRAPH GraphRAGChatHistoryV2
 
-CREATE SCHEMA_CHANGE JOB add_graphrag_chat_history_schema FOR GRAPH GraphRAGChatHistory {
+CREATE SCHEMA_CHANGE JOB add_graphrag_chat_history_v2_schema
+FOR GRAPH GraphRAGChatHistoryV2 {
     ADD VERTEX ChatUser(
-        PRIMARY_ID user_id STRING,
+        PRIMARY_ID user_key STRING,
+        principal_hash STRING,
+        owner_role STRING,
+        scope_id STRING,
         created_at UINT,
         updated_at UINT
     ) WITH PRIMARY_ID_AS_ATTRIBUTE="true";
 
     ADD VERTEX ChatConversation(
-        PRIMARY_ID conversation_id STRING,
+        PRIMARY_ID conversation_key STRING,
+        conversation_id STRING,
+        owner_role STRING,
+        scope_id STRING,
         graph_name STRING,
         title STRING,
         status STRING,
         next_sequence UINT,
-        last_message_id STRING,
+        last_message_key STRING,
         created_at UINT,
         updated_at UINT,
-        deleted_at UINT,
         payload_hash STRING
     ) WITH PRIMARY_ID_AS_ATTRIBUTE="true";
 
     ADD VERTEX ChatMessage(
-        PRIMARY_ID message_id STRING,
+        PRIMARY_ID message_key STRING,
+        message_id STRING,
         conversation_id STRING,
+        owner_role STRING,
         turn_id STRING,
         sequence_no UINT,
         parent_message_id STRING,
@@ -49,10 +54,19 @@ CREATE SCHEMA_CHANGE JOB add_graphrag_chat_history_schema FOR GRAPH GraphRAGChat
         payload_hash STRING
     ) WITH PRIMARY_ID_AS_ATTRIBUTE="true";
 
+    ADD VERTEX ChatSearchTerm(
+        PRIMARY_ID term_key STRING,
+        term_hash STRING,
+        owner_role STRING,
+        created_at UINT
+    ) WITH PRIMARY_ID_AS_ATTRIBUTE="true";
+
     ADD VERTEX ChatTrace(
-        PRIMARY_ID trace_id STRING,
+        PRIMARY_ID trace_key STRING,
+        trace_id STRING,
         conversation_id STRING,
         message_id STRING,
+        owner_role STRING,
         request_id STRING,
         status STRING,
         response_type STRING,
@@ -66,8 +80,10 @@ CREATE SCHEMA_CHANGE JOB add_graphrag_chat_history_schema FOR GRAPH GraphRAGChat
     ) WITH PRIMARY_ID_AS_ATTRIBUTE="true";
 
     ADD VERTEX ChatTraceStep(
-        PRIMARY_ID step_id STRING,
+        PRIMARY_ID step_key STRING,
+        step_id STRING,
         trace_id STRING,
+        owner_role STRING,
         ordinal UINT,
         step_type STRING,
         tool_name STRING,
@@ -81,35 +97,27 @@ CREATE SCHEMA_CHANGE JOB add_graphrag_chat_history_schema FOR GRAPH GraphRAGChat
     ) WITH PRIMARY_ID_AS_ATTRIBUTE="true";
 
     ADD DIRECTED EDGE OWNS_CONVERSATION(
-        FROM ChatUser,
-        TO ChatConversation
+        FROM ChatUser, TO ChatConversation
     ) WITH REVERSE_EDGE="OWNED_BY_USER";
-
     ADD DIRECTED EDGE HAS_MESSAGE(
-        FROM ChatConversation,
-        TO ChatMessage
+        FROM ChatConversation, TO ChatMessage
     ) WITH REVERSE_EDGE="MESSAGE_OF_CONVERSATION";
-
     ADD DIRECTED EDGE REPLIES_TO(
-        FROM ChatMessage,
-        TO ChatMessage
+        FROM ChatMessage, TO ChatMessage
     );
-
+    ADD DIRECTED EDGE TERM_HAS_MESSAGE(
+        FROM ChatSearchTerm, TO ChatMessage
+    ) WITH REVERSE_EDGE="MESSAGE_HAS_TERM";
     ADD DIRECTED EDGE HAS_TRACE(
-        FROM ChatMessage,
-        TO ChatTrace
+        FROM ChatMessage, TO ChatTrace
     ) WITH REVERSE_EDGE="TRACE_OF_MESSAGE";
-
     ADD DIRECTED EDGE HAS_STEP(
-        FROM ChatTrace,
-        TO ChatTraceStep
+        FROM ChatTrace, TO ChatTraceStep
     ) WITH REVERSE_EDGE="STEP_OF_TRACE";
-
     ADD DIRECTED EDGE DEPENDS_ON(
-        FROM ChatTraceStep,
-        TO ChatTraceStep
+        FROM ChatTraceStep, TO ChatTraceStep
     );
 }
 
-RUN SCHEMA_CHANGE JOB add_graphrag_chat_history_schema
-DROP JOB add_graphrag_chat_history_schema
+RUN SCHEMA_CHANGE JOB add_graphrag_chat_history_v2_schema
+DROP JOB add_graphrag_chat_history_v2_schema

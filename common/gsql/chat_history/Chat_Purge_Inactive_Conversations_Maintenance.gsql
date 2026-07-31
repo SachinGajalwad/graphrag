@@ -1,0 +1,29 @@
+CREATE OR REPLACE DISTRIBUTED QUERY
+Chat_Purge_Inactive_Conversations_Maintenance(
+    UINT cutoff_epoch,
+    INT batch_size
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@deleted;
+    STRING status = "forbidden";
+    IF is_granted_to_current_roles("GraphRAGChatHistoryMaintenance") THEN
+        all_conversations = {ChatConversation.*};
+        expired = SELECT c FROM all_conversations:c
+            WHERE c.updated_at <= cutoff_epoch
+            ORDER BY c.updated_at ASC
+            LIMIT batch_size;
+        messages = SELECT m
+            FROM expired:c -(HAS_MESSAGE>:e)- ChatMessage:m;
+        traces = SELECT t
+            FROM messages:m -(HAS_TRACE>:e)- ChatTrace:t;
+        steps = SELECT s
+            FROM traces:t -(HAS_STEP>:e)- ChatTraceStep:s;
+        remove_steps = SELECT s FROM steps:s POST-ACCUM DELETE(s);
+        remove_traces = SELECT t FROM traces:t POST-ACCUM DELETE(t);
+        remove_messages = SELECT m FROM messages:m POST-ACCUM DELETE(m);
+        remove_conversations = SELECT c FROM expired:c POST-ACCUM
+            DELETE(c), @@deleted += 1;
+        status = "ok";
+    END;
+    PRINT status AS status;
+    PRINT @@deleted AS deleted;
+}

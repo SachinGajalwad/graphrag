@@ -24,14 +24,24 @@ fi
 
 root_dir=${1:-./graphrag}
 llm_provider=${2:-openai}
-tg_username_raw=${3:-tigergraph}
-tg_password_raw=${4:-tigergraph}
-tg_username=$(echo "$tg_username_raw" | sed 's/[][\/.^$*+?|(){}]/\\&/g')
-tg_password=$(echo "$tg_password_raw" | sed 's/[][\/.^$*+?|(){}]/\\&/g')
+tg_username_raw=${3:?Pass the TigerGraph bootstrap username as argument 3}
+tg_password_raw=${4:?Pass the TigerGraph bootstrap password as argument 4}
+if [[ "$tg_password_raw" == "tigergraph" ]]; then
+  echo "The default TigerGraph password is not allowed."
+  exit 4
+fi
+: "${CHAT_HISTORY_ADMIN_USERNAME:?Set CHAT_HISTORY_ADMIN_USERNAME}"
+: "${CHAT_HISTORY_ADMIN_PASSWORD:?Set CHAT_HISTORY_ADMIN_PASSWORD}"
+: "${CHAT_HISTORY_MAINTENANCE_USERNAME:?Set CHAT_HISTORY_MAINTENANCE_USERNAME}"
+: "${CHAT_HISTORY_MAINTENANCE_PASSWORD:?Set CHAT_HISTORY_MAINTENANCE_PASSWORD}"
+: "${CHAT_HISTORY_HEALTH_USERNAME:?Set CHAT_HISTORY_HEALTH_USERNAME}"
+: "${CHAT_HISTORY_HEALTH_PASSWORD:?Set CHAT_HISTORY_HEALTH_PASSWORD}"
+: "${TIGERGRAPH_SERVICE_USERNAME:?Set TIGERGRAPH_SERVICE_USERNAME}"
+: "${TIGERGRAPH_SERVICE_PASSWORD:?Set TIGERGRAPH_SERVICE_PASSWORD}"
 export TIGERGRAPH_USERNAME="$tg_username_raw"
 export TIGERGRAPH_PASSWORD="$tg_password_raw"
-export CHAT_HISTORY_RUNTIME_USERNAME="$tg_username_raw"
-export CHAT_HISTORY_RUNTIME_PASSWORD="$tg_password_raw"
+export CHAT_HISTORY_BOOTSTRAP_USERNAME="$tg_username_raw"
+export CHAT_HISTORY_BOOTSTRAP_PASSWORD="$tg_password_raw"
 
 if [[ -z $LLM_API_KEY ]]; then
   echo "Warning: LLM_API_KEY is not found in current environment, please set it using 'export LLM_API_KEY=xxx'."
@@ -49,9 +59,9 @@ mkdir -p configs || true
 curl -sk https://raw.githubusercontent.com/tigergraph/graphrag/refs/heads/main/docs/tutorials/docker-compose.yml | sed "s/community:4.2.2/community:${tg_version}/g" > docker-compose.yml
 curl -sk https://raw.githubusercontent.com/tigergraph/graphrag/refs/heads/main/docs/tutorials/configs/nginx.conf -o configs/nginx.conf
 curl -sk "https://raw.githubusercontent.com/tigergraph/graphrag/refs/heads/main/docs/tutorials/configs/server_config.json.${llm_provider}" | sed '/"gsPort": "14240"/a\
-    "username": "'${tg_username}'",\
-    "password": "'${tg_password}'",
-' | sed "s/YOUR_LLM_API_KEY_HERE/${LLM_API_KEY}/g" > configs/server_config.json
+    "username": "${TIGERGRAPH_SERVICE_USERNAME}",\
+    "password": "${TIGERGRAPH_SERVICE_PASSWORD}",
+' | sed 's/YOUR_LLM_API_KEY_HERE/${LLM_API_KEY}/g' > configs/server_config.json
 
 echo "Starting GraphRAG services..."
 docker compose pull --ignore-pull-failures

@@ -102,18 +102,33 @@ spec:
               value: "INFO"
             - name: USE_CYPHER
               value: "true"
+            - name: TIGERGRAPH_SERVICE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-database-service
+                  key: username
+            - name: TIGERGRAPH_SERVICE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-database-service
+                  key: password
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-llm
+                  key: api-key
             - name: CHAT_HISTORY_GRAPH
-              value: "GraphRAGChatHistory"
-            - name: CHAT_HISTORY_TG_USERNAME
+              value: "GraphRAGChatHistoryV2"
+            - name: CHAT_HISTORY_HEALTH_USERNAME
               valueFrom:
                 secretKeyRef:
                   name: graphrag-chat-history
-                  key: runtime-username
-            - name: CHAT_HISTORY_TG_PASSWORD
+                  key: health-username
+            - name: CHAT_HISTORY_HEALTH_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: graphrag-chat-history
-                  key: runtime-password
+                  key: health-password
           volumeMounts:
             - name: configs
               mountPath: /code/configs
@@ -165,6 +180,21 @@ spec:
               value: "INFO"
             - name: INIT_EMBED_STORE
               value: "false"
+            - name: TIGERGRAPH_SERVICE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-database-service
+                  key: username
+            - name: TIGERGRAPH_SERVICE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-database-service
+                  key: password
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-llm
+                  key: api-key
           volumeMounts:
             - name: configs
               mountPath: /code/configs
@@ -207,7 +237,7 @@ spec:
             - name: SERVER_CONFIG
               value: "/code/configs/server_config.json"
             - name: CHAT_HISTORY_GRAPH
-              value: "GraphRAGChatHistory"
+              value: "GraphRAGChatHistoryV2"
             - name: CHAT_HISTORY_BOOTSTRAP_USERNAME
               valueFrom:
                 secretKeyRef:
@@ -218,11 +248,40 @@ spec:
                 secretKeyRef:
                   name: graphrag-chat-history
                   key: bootstrap-password
-            - name: CHAT_HISTORY_RUNTIME_USERNAME
+            - name: CHAT_HISTORY_ADMIN_USERNAME
               valueFrom:
                 secretKeyRef:
                   name: graphrag-chat-history
-                  key: runtime-username
+                  key: admin-username
+            - name: CHAT_HISTORY_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-chat-history
+                  key: admin-password
+            - name: CHAT_HISTORY_MAINTENANCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-chat-history
+                  key: maintenance-username
+            - name: CHAT_HISTORY_MAINTENANCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-chat-history
+                  key: maintenance-password
+            - name: CHAT_HISTORY_HEALTH_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-chat-history
+                  key: health-username
+            - name: CHAT_HISTORY_HEALTH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: graphrag-chat-history
+                  key: health-password
+            - name: TIGERGRAPH_GSQL_AUTH_ENABLED
+              value: "true"
+            - name: TIGERGRAPH_RESTPP_AUTH_ENABLED
+              value: "true"
           volumeMounts:
             - name: configs
               mountPath: /code/configs
@@ -257,17 +316,17 @@ spec:
                 - name: SERVER_CONFIG
                   value: "/code/configs/server_config.json"
                 - name: CHAT_HISTORY_GRAPH
-                  value: "GraphRAGChatHistory"
-                - name: CHAT_HISTORY_TG_USERNAME
+                  value: "GraphRAGChatHistoryV2"
+                - name: CHAT_HISTORY_MAINTENANCE_USERNAME
                   valueFrom:
                     secretKeyRef:
                       name: graphrag-chat-history
-                      key: runtime-username
-                - name: CHAT_HISTORY_TG_PASSWORD
+                      key: maintenance-username
+                - name: CHAT_HISTORY_MAINTENANCE_PASSWORD
                   valueFrom:
                     secretKeyRef:
                       name: graphrag-chat-history
-                      key: runtime-password
+                      key: maintenance-password
               volumeMounts:
                 - name: configs
                   mountPath: /code/configs

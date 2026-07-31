@@ -1,0 +1,83 @@
+name: Chat History Production Validation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 3 * * 1"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CHAT_HISTORY_PRODUCTION_VALIDATION: "true"
+      CHAT_HISTORY_VALIDATION_SCOPE: "production-live"
+      CHAT_HISTORY_VALIDATION_ARTIFACT_DIR: "artifacts"
+      CHAT_HISTORY_GRAPH: "GraphRAGChatHistoryV2"
+      CHAT_HISTORY_PRODUCTION_GRAPH: ${{ secrets.CHAT_HISTORY_PRODUCTION_GRAPH }}
+      CHAT_HISTORY_PRODUCTION_API_URL: ${{ secrets.CHAT_HISTORY_PRODUCTION_API_URL }}
+      CHAT_HISTORY_PRODUCTION_ALICE_USERNAME: ${{ secrets.CHAT_HISTORY_PRODUCTION_ALICE_USERNAME }}
+      CHAT_HISTORY_PRODUCTION_ALICE_PASSWORD: ${{ secrets.CHAT_HISTORY_PRODUCTION_ALICE_PASSWORD }}
+      CHAT_HISTORY_PRODUCTION_BOB_USERNAME: ${{ secrets.CHAT_HISTORY_PRODUCTION_BOB_USERNAME }}
+      CHAT_HISTORY_PRODUCTION_BOB_PASSWORD: ${{ secrets.CHAT_HISTORY_PRODUCTION_BOB_PASSWORD }}
+      CHAT_HISTORY_BOOTSTRAP_USERNAME: ${{ secrets.CHAT_HISTORY_BOOTSTRAP_USERNAME }}
+      CHAT_HISTORY_BOOTSTRAP_PASSWORD: ${{ secrets.CHAT_HISTORY_BOOTSTRAP_PASSWORD }}
+      CHAT_HISTORY_ADMIN_USERNAME: ${{ secrets.CHAT_HISTORY_ADMIN_USERNAME }}
+      CHAT_HISTORY_ADMIN_PASSWORD: ${{ secrets.CHAT_HISTORY_ADMIN_PASSWORD }}
+      CHAT_HISTORY_MAINTENANCE_USERNAME: ${{ secrets.CHAT_HISTORY_MAINTENANCE_USERNAME }}
+      CHAT_HISTORY_MAINTENANCE_PASSWORD: ${{ secrets.CHAT_HISTORY_MAINTENANCE_PASSWORD }}
+      CHAT_HISTORY_PROVISIONING_KEY: ${{ secrets.CHAT_HISTORY_PROVISIONING_KEY }}
+      SERVER_CONFIG: ${{ secrets.CHAT_HISTORY_PRODUCTION_SERVER_CONFIG }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Verify required integration secrets
+        run: |
+          test -n "$CHAT_HISTORY_PRODUCTION_GRAPH"
+          test -n "$CHAT_HISTORY_PRODUCTION_API_URL"
+          test -n "$CHAT_HISTORY_PRODUCTION_ALICE_USERNAME"
+          test -n "$CHAT_HISTORY_PRODUCTION_ALICE_PASSWORD"
+          test -n "$CHAT_HISTORY_PRODUCTION_BOB_USERNAME"
+          test -n "$CHAT_HISTORY_PRODUCTION_BOB_PASSWORD"
+          test -n "$CHAT_HISTORY_BOOTSTRAP_USERNAME"
+          test -n "$CHAT_HISTORY_BOOTSTRAP_PASSWORD"
+          test -n "$CHAT_HISTORY_ADMIN_USERNAME"
+          test -n "$CHAT_HISTORY_ADMIN_PASSWORD"
+          test -n "$CHAT_HISTORY_MAINTENANCE_USERNAME"
+          test -n "$CHAT_HISTORY_MAINTENANCE_PASSWORD"
+          test -n "$CHAT_HISTORY_PROVISIONING_KEY"
+          test -n "$SERVER_CONFIG"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r common/requirements.txt
+          pip install pytest pytest-asyncio websocket-client
+
+      - name: Run mandatory production profile
+        run: |
+          mkdir -p artifacts
+          PYTHONPATH="$PWD:$PWD/graphrag:$PWD/graphrag/app" \
+            pytest graphrag/tests/production \
+            --junitxml=artifacts/chat-history-production-junit.xml
+
+      - name: Generate sanitized evidence report
+        if: always()
+        run: |
+          PYTHONPATH="$PWD" python -m common.chat_history.validation_report \
+            --junit artifacts/chat-history-production-junit.xml \
+            --output artifacts/chat-history-production-report.json
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-history-production-validation
+          path: artifacts/
+          if-no-files-found: error

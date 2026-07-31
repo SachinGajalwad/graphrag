@@ -1,0 +1,56 @@
+{
+  "commit_sha": "b3d1809b545868dcccfb8e0b5bbe338ac5713905",
+  "generated_at": "2026-07-31T07:44:46.462068+00:00",
+  "query_profiles": {
+    "status": "not-collected"
+  },
+  "rest_transcripts": {
+    "status": "not-collected"
+  },
+  "role_grant_matrix": {
+    "GraphRAGChatHistoryAdmin": {
+      "admin_feedback": true,
+      "health": false,
+      "maintenance": false,
+      "owner_queries": false
+    },
+    "GraphRAGChatHistoryHealth": {
+      "admin_feedback": false,
+      "health": true,
+      "maintenance": false,
+      "owner_queries": false
+    },
+    "GraphRAGChatHistoryMaintenance": {
+      "admin_feedback": false,
+      "health": false,
+      "maintenance": true,
+      "owner_queries": false
+    },
+    "GraphRAGChatHistoryUser": {
+      "admin_feedback": false,
+      "health": false,
+      "maintenance": false,
+      "owner_queries": true
+    }
+  },
+  "sanitization": {
+    "credentials_included": false,
+    "message_content_included": false,
+    "owner_scopes_included": false
+  },
+  "schema_version": 1,
+  "screenshots": [],
+  "source_tree_dirty": true,
+  "test_matrix": {
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0,
+    "status": "passed",
+    "tests": 74
+  },
+  "tigergraph_version": "not-collected",
+  "validation_scope": "local-unit",
+  "websocket_transcripts": {
+    "status": "not-collected"
+  }
+}

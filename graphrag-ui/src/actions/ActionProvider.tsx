@@ -266,6 +266,20 @@ const ActionProvider: React.FC<ActionProviderProps> = ({
   const queryGraphragWs = (msg) => {
     lastUserQueryRef.current = msg;
     abortedRef.current = false;  // new question — resume processing messages
+    if (!selectedGraph) {
+      const noGraphMessage = createChatBotMessage({
+        content:
+          "No knowledge graph is assigned to this account. Ask an administrator to grant graph access, then log out and log in again.",
+        response_type: "system",
+      });
+      setState((prev: any) => ({
+        ...prev,
+        messages: [...prev.messages, noGraphMessage],
+      }));
+      document.body.classList.remove("chat-streaming");
+      window.dispatchEvent(new Event("chat:streaming-end"));
+      return;
+    }
     const queryGraphragWsTest = (msg: string) => {
       sendMessage(msg);
     };

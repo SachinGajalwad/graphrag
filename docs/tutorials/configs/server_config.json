@@ -3,6 +3,8 @@
     "hostname": "http://tigergraph",
     "restppPort": "14240",
     "gsPort": "14240",
+    "username": "${TIGERGRAPH_SERVICE_USERNAME}",
+    "password": "${TIGERGRAPH_SERVICE_PASSWORD}",
     "default_timeout": 300,
     "default_mem_threshold": 5000,
     "default_thread_limit": 8
@@ -15,7 +17,7 @@
   "llm_config": {
     "token_limit": 0,
     "authentication_configuration": {
-      "OPENAI_API_KEY": "YOUR_LLM_API_KEY_HERE"
+      "OPENAI_API_KEY": "${LLM_API_KEY}"
     },
     "embedding_service": {
       "model_name": "text-embedding-3-small",

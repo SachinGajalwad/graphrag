@@ -68,6 +68,8 @@ class GraphRAGToolContext:
     # Principal- and current-graph-bound operational history repository.
     # Present only for authenticated chat requests.
     history_repository: Optional[Any] = None
+    # Mutable request-wide aggregate budget shared by all history tools.
+    history_budget: Optional[Any] = None
 
     def emit(self, msg: str) -> None:
         if self.progress is not None:

@@ -1,22 +1,53 @@
-
+/*
+ * Synchronous, idempotent owner-scoped hard delete.
+ */
 CREATE OR REPLACE DISTRIBUTED QUERY Chat_Delete_My_Conversation(
-    STRING principal_id,
     STRING graph_name,
-    STRING conversation_id,
-    UINT event_time
-) FOR GRAPH GraphRAGChatHistory SYNTAX v2 {
+    STRING conversation_id
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @remaining_messages;
+    SumAccum<INT> @@identity_count;
     SumAccum<INT> @@deleted;
-    owner_seed = {ChatUser.*};
+    SumAccum<INT> @@messages_deleted;
+    SumAccum<INT> @@traces_deleted;
+    SumAccum<INT> @@steps_deleted;
+    SumAccum<INT> @@terms_deleted;
+
+    users = {ChatUser.*};
+    identity = SELECT u FROM users:u ACCUM @@identity_count += 1 LIMIT 2;
     owned = SELECT c
-        FROM owner_seed:u -(OWNS_CONVERSATION>:e)- ChatConversation:c
-        WHERE u.user_id == principal_id
+        FROM identity:u -(OWNS_CONVERSATION>:e)- ChatConversation:c
+        WHERE @@identity_count == 1
           AND c.conversation_id == conversation_id
-          AND c.graph_name == graph_name
-          AND c.status != "deleted"
-        POST-ACCUM
-          c.status = "deleted",
-          c.deleted_at = event_time,
-          c.updated_at = event_time,
-          @@deleted += 1;
+          AND c.graph_name == graph_name;
+    messages = SELECT m
+        FROM owned:c -(HAS_MESSAGE>:e)- ChatMessage:m;
+    terms = SELECT t
+        FROM messages:m -(MESSAGE_HAS_TERM>:e)- ChatSearchTerm:t;
+    traces = SELECT t
+        FROM messages:m -(HAS_TRACE>:e)- ChatTrace:t;
+    steps = SELECT s
+        FROM traces:t -(HAS_STEP>:e)- ChatTraceStep:s;
+
+    remove_steps = SELECT s FROM steps:s POST-ACCUM
+        DELETE(s), @@steps_deleted += 1;
+    remove_traces = SELECT t FROM traces:t POST-ACCUM
+        DELETE(t), @@traces_deleted += 1;
+    remove_messages = SELECT m FROM messages:m POST-ACCUM
+        DELETE(m), @@messages_deleted += 1;
+    remove_conversation = SELECT c FROM owned:c POST-ACCUM
+        DELETE(c), @@deleted += 1;
+
+    remaining = SELECT m
+        FROM terms:t -(TERM_HAS_MESSAGE>:e)- ChatMessage:m
+        ACCUM t.@remaining_messages += 1;
+    orphan_terms = SELECT t FROM terms:t
+        WHERE t.@remaining_messages == 0
+        POST-ACCUM DELETE(t), @@terms_deleted += 1;
+
     PRINT @@deleted AS deleted;
+    PRINT @@messages_deleted AS messages_deleted;
+    PRINT @@traces_deleted AS traces_deleted;
+    PRINT @@steps_deleted AS steps_deleted;
+    PRINT @@terms_deleted AS terms_deleted;
 }

@@ -1,0 +1,20 @@
+CREATE OR REPLACE DISTRIBUTED QUERY Chat_Get_My_Recent_Context(
+    STRING graph_name,
+    STRING conversation_id,
+    INT message_limit
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@identity_count;
+    users = {ChatUser.*};
+    identity = SELECT u FROM users:u ACCUM @@identity_count += 1 LIMIT 2;
+    owned = SELECT c
+        FROM identity:u -(OWNS_CONVERSATION>:e)- ChatConversation:c
+        WHERE @@identity_count == 1
+          AND c.conversation_id == conversation_id
+          AND c.graph_name == graph_name;
+    rows = SELECT m
+        FROM owned:c -(HAS_MESSAGE>:e)- ChatMessage:m
+        ORDER BY m.sequence_no DESC, m.message_id DESC
+        LIMIT message_limit;
+    PRINT owned AS conversation;
+    PRINT rows AS rows;
+}

@@ -62,22 +62,29 @@ SUPPORTAI_RETRIEVER_QUERIES = [
 ]
 
 # Dedicated operational graph queries. These are installed only on
-# ``GraphRAGChatHistory`` by ``common.chat_history.bootstrap``; they are not
+# ``GraphRAGChatHistoryV2`` by ``common.chat_history.bootstrap``; they are not
 # part of application-graph initialization or Migration Assistant checks.
 CHAT_HISTORY_QUERIES = [
     "common/gsql/chat_history/Chat_History_Health",
+    "common/gsql/chat_history/Chat_Get_Current_Identity",
     "common/gsql/chat_history/Chat_Begin_Turn",
     "common/gsql/chat_history/Chat_Complete_Turn",
     "common/gsql/chat_history/Chat_List_My_Conversations",
     "common/gsql/chat_history/Chat_Get_My_Conversation",
+    "common/gsql/chat_history/Chat_Get_My_Recent_Context",
     "common/gsql/chat_history/Chat_Search_My_Messages",
     "common/gsql/chat_history/Chat_Get_My_Feedback",
     "common/gsql/chat_history/Chat_Update_My_Feedback",
     "common/gsql/chat_history/Chat_Delete_My_Conversation",
     "common/gsql/chat_history/Chat_Get_My_Trace",
     "common/gsql/chat_history/Chat_Get_All_Feedback_Admin",
-    "common/gsql/chat_history/Chat_Expire_Traces_Admin",
+    "common/gsql/chat_history/Chat_Verify_Purge_Admin",
+    "common/gsql/chat_history/Chat_Expire_Traces_Maintenance",
+    "common/gsql/chat_history/Chat_Purge_Inactive_Conversations_Maintenance",
+    "common/gsql/chat_history/Chat_Cleanup_Orphans_Maintenance",
+    "common/gsql/chat_history/Chat_Provision_User_Admin",
     "common/gsql/chat_history/Chat_Import_Legacy_Message",
+    "common/gsql/chat_history/Chat_Import_Legacy_Trace",
 ]
 
 # Eventual-consistency-checker queries. The ECC checker is opt-in and off by

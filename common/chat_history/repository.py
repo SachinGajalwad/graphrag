@@ -13,17 +13,20 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from functools import lru_cache
 from typing import Any
 
 from pyTigerGraph import TigerGraphConnection
 
 from common.db.connection_utils import normalize_restpp_url
 
+from .audit import log_purge
+from .indexing import index_term_hashes, owner_scoped_term_hashes, search_tokens
+from .memory import bound_turns
 from .models import ConversationPage, HistoryMessage, TraceEnvelope, epoch_now
 from .principal import HistoryPrincipal
 from .redaction import (
@@ -106,8 +109,10 @@ def _epoch_to_iso(value: Any) -> str | None:
         return None
     if epoch <= 0:
         return None
-    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat().replace(
-        "+00:00", "Z"
+    return (
+        datetime.fromtimestamp(epoch, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
     )
 
 
@@ -155,6 +160,13 @@ def _rows(raw: Any, key: str) -> list[dict[str, Any]]:
     return [_vertex_attributes(item) for item in value]
 
 
+def _require_privileged_status(raw: Any) -> dict[str, Any]:
+    payload = _payload(raw)
+    if str(payload.get("status") or "") != "ok":
+        raise PermissionError("TigerGraph history role authorization failed")
+    return payload
+
+
 def _encode_cursor(value: dict[str, Any]) -> str:
     raw = _canonical_json(value).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
@@ -170,16 +182,14 @@ def _decode_cursor(value: str | None) -> dict[str, Any]:
     except Exception as exc:
         raise ValueError("Invalid history cursor") from exc
     if not isinstance(parsed, dict):
-        raise ValueError("Invalid history cursor")
+        raise TypeError("Invalid history cursor")
     return parsed
 
 
 def _conversation_api(
     attrs: dict[str, Any], principal: HistoryPrincipal
 ) -> dict[str, Any]:
-    conversation_id = str(
-        attrs.get("conversation_id") or attrs.get("id") or ""
-    )
+    conversation_id = str(attrs.get("conversation_id") or attrs.get("id") or "")
     return {
         "conversation_id": conversation_id,
         "user_id": principal.user_id,
@@ -205,9 +215,7 @@ def _message_api(attrs: dict[str, Any]) -> dict[str, Any]:
         "content": attrs.get("content") or "",
         "answered_question": bool(attrs.get("answered_question") or False),
         "response_type": attrs.get("response_type") or None,
-        "query_sources": _decode_json(
-            attrs.get("query_sources_json"), None
-        ),
+        "query_sources": _decode_json(attrs.get("query_sources_json"), None),
         "role": attrs.get("role") or "",
         "response_time": float(attrs.get("response_time") or 0.0),
         "feedback": int(attrs.get("feedback") or 0),
@@ -220,18 +228,18 @@ def _message_api(attrs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@lru_cache(maxsize=4)
-def _runtime_connection(
+def create_history_connection(
+    *,
+    username: str = "",
+    password: str = "",
+    token: str = "",
     graph_name: str,
-    runtime_token: str,
-    runtime_username: str,
-    runtime_password: str,
     timeout_seconds: int,
 ) -> TigerGraphConnection:
-    if not runtime_token and not (runtime_username and runtime_password):
+    """Create a non-cached TigerGraph session for exactly one caller."""
+    if not token and not (username and password):
         raise HistoryConfigurationError(
-            "Set CHAT_HISTORY_TG_TOKEN or both CHAT_HISTORY_TG_USERNAME "
-            "and CHAT_HISTORY_TG_PASSWORD"
+            "Caller-scoped TigerGraph history credentials are required"
         )
 
     db_config = load_database_config()
@@ -241,11 +249,11 @@ def _runtime_connection(
         "restppPort": db_config.get("restppPort", "9000"),
         "gsPort": db_config.get("gsPort", "14240"),
     }
-    if runtime_token:
-        kwargs["apiToken"] = runtime_token
+    if token:
+        kwargs["apiToken"] = token
     else:
-        kwargs["username"] = runtime_username
-        kwargs["password"] = runtime_password
+        kwargs["username"] = username
+        kwargs["password"] = password
 
     conn = normalize_restpp_url(TigerGraphConnection(**kwargs))
     conn.customizeHeader(
@@ -255,13 +263,21 @@ def _runtime_connection(
     return conn
 
 
-def _default_connection(settings: HistorySettings) -> TigerGraphConnection:
-    return _runtime_connection(
-        settings.graph_name,
-        settings.runtime_token,
-        settings.runtime_username,
-        settings.runtime_password,
-        settings.timeout_seconds,
+def create_job_history_connection(
+    purpose: str, *, settings: HistorySettings | None = None
+) -> TigerGraphConnection:
+    """Create an isolated admin/maintenance/health job session.
+
+    Normal API repositories never call this function.
+    """
+    settings = settings or HistorySettings.from_env()
+    prefix = f"CHAT_HISTORY_{purpose.upper()}"
+    return create_history_connection(
+        graph_name=settings.graph_name,
+        username=os.getenv(f"{prefix}_USERNAME", ""),
+        password=os.getenv(f"{prefix}_PASSWORD", ""),
+        token=os.getenv(f"{prefix}_TOKEN", ""),
+        timeout_seconds=settings.timeout_seconds,
     )
 
 
@@ -279,18 +295,16 @@ class _QueryRepository:
     @property
     def connection(self) -> Any:
         if self._connection is None:
-            self._connection = _default_connection(self.settings)
+            raise HistoryConfigurationError(
+                "A request-scoped TigerGraph history connection is required"
+            )
         return self._connection
 
-    def _run_query_sync(
-        self, query_name: str, params: dict[str, Any]
-    ) -> Any:
+    def _run_query_sync(self, query_name: str, params: dict[str, Any]) -> Any:
         last_error: Exception | None = None
         for attempt in range(self.settings.transient_attempts):
             try:
-                return self.connection.runInstalledQuery(
-                    query_name, params=params
-                )
+                return self.connection.runInstalledQuery(query_name, params=params)
             except (
                 HistoryConfigurationError,
                 HistoryConflictError,
@@ -298,7 +312,7 @@ class _QueryRepository:
                 HistoryPayloadTooLargeError,
             ):
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - normalize connector failures.
                 last_error = exc
                 if attempt + 1 < self.settings.transient_attempts:
                     time.sleep(0.1 * (attempt + 1))
@@ -313,9 +327,7 @@ class _QueryRepository:
             f"TigerGraph history query {query_name} is unavailable"
         ) from last_error
 
-    async def _run_query(
-        self, query_name: str, params: dict[str, Any]
-    ) -> Any:
+    async def _run_query(self, query_name: str, params: dict[str, Any]) -> Any:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._executor, self._run_query_sync, query_name, params
@@ -336,12 +348,38 @@ class PrincipalHistoryRepository(_QueryRepository):
         super().__init__(connection=connection, settings=settings)
         self.principal = principal
         self.current_graph = current_graph
-        if current_graph is not None and not principal.can_access_graph(
-            current_graph
-        ):
+        self._identity: dict[str, str] | None = None
+        if current_graph is not None and not principal.can_access_graph(current_graph):
             raise HistoryNotFoundError("Conversation not found")
 
-    def for_graph(self, graph_name: str) -> "PrincipalHistoryRepository":
+    def _identity_sync(self) -> dict[str, str]:
+        if self._identity is not None:
+            return self._identity
+        raw = self._run_query_sync("Chat_Get_Current_Identity", {})
+        rows = _rows(raw, "identity")
+        if len(rows) != 1:
+            raise HistoryConfigurationError(
+                "Caller has zero or multiple visible history identities"
+            )
+        identity = {
+            "owner_role": str(rows[0].get("owner_role") or ""),
+            "scope_id": str(rows[0].get("scope_id") or ""),
+        }
+        if not all(identity.values()):
+            raise HistoryConfigurationError(
+                "Caller history identity is not provisioned"
+            )
+        self._identity = identity
+        return identity
+
+    def _index_hashes(self, content: str) -> list[str]:
+        return index_term_hashes(
+            self._identity_sync()["scope_id"],
+            content,
+            max_terms=self.settings.search_max_index_terms,
+        )
+
+    def for_graph(self, graph_name: str) -> PrincipalHistoryRepository:
         return PrincipalHistoryRepository(
             self.principal,
             current_graph=graph_name,
@@ -404,14 +442,13 @@ class PrincipalHistoryRepository(_QueryRepository):
         raw = await self._run_query(
             "Chat_Begin_Turn",
             {
-                "principal_id": self.principal.user_id,
                 "graph_name": graph,
                 "conversation_id": data["conversation_id"],
                 "conversation_title": title,
                 "conversation_hash": _payload_hash(
                     {
                         "conversation_id": data["conversation_id"],
-                        "principal_id": self.principal.user_id,
+                        "owner_scope": self._identity_sync()["scope_id"],
                         "graph_name": graph,
                     }
                 ),
@@ -421,6 +458,7 @@ class PrincipalHistoryRepository(_QueryRepository):
                 "model_name": data.get("model") or "",
                 "content": content,
                 "payload_hash": _payload_hash(idempotent),
+                "search_term_hashes": self._index_hashes(content),
                 "event_time": event_time,
                 "create_if_missing": bool(create_if_missing),
             },
@@ -450,9 +488,7 @@ class PrincipalHistoryRepository(_QueryRepository):
         self._check_message_size(content)
         event_time = event_time or trace.created_at or epoch_now()
 
-        trace_data, trace_cut = prepare_trace_payload(
-            trace.trace_data, self.settings
-        )
+        trace_data, trace_cut = prepare_trace_payload(trace.trace_data, self.settings)
         trace.truncated = bool(trace.truncated or trace_cut)
         trace_json = _canonical_json(trace_data)
         provenance, provenance_cut = prepare_trace_payload(
@@ -487,22 +523,12 @@ class PrincipalHistoryRepository(_QueryRepository):
                 for dependency in step_data.get("depends_on", [])
                 if dependency in valid_step_ids
             ]
-            step_data["depends_on_json"] = _canonical_json(
-                step_data.pop("depends_on")
-            )
+            step_data["depends_on_json"] = _canonical_json(step_data.pop("depends_on"))
             steps_payload.append(step_data)
-        steps_json = (
-            _canonical_json(steps_payload) if steps_payload else ""
-        )
+        steps_json = _canonical_json(steps_payload) if steps_payload else ""
 
         def trace_storage_bytes() -> int:
-            return len(
-                (
-                    trace_json
-                    + provenance_json
-                    + steps_json
-                ).encode("utf-8")
-            )
+            return len((trace_json + provenance_json + steps_json).encode("utf-8"))
 
         if trace_storage_bytes() > self.settings.max_trace_bytes:
             trace.truncated = True
@@ -526,6 +552,14 @@ class PrincipalHistoryRepository(_QueryRepository):
             trace_data["truncated"] = True
             trace_json = _canonical_json(trace_data)
 
+        trace_payload_hash = _payload_hash(
+            {
+                "trace": trace_data,
+                "provenance": provenance,
+                "steps": steps_payload,
+                "truncated": trace.truncated,
+            }
+        )
         message_hash_input = {
             "conversation_id": data["conversation_id"],
             "message_id": data["message_id"],
@@ -537,11 +571,14 @@ class PrincipalHistoryRepository(_QueryRepository):
             "answered_question": bool(data.get("answered_question")),
             "response_type": data.get("response_type"),
             "query_sources": safe_query_sources,
+            # The base user role may create traces but cannot read them. Bind
+            # the protected trace payload to the readable assistant-message
+            # hash so replay validation does not need a ChatTrace traversal.
+            "trace_payload_hash": trace_payload_hash,
         }
         raw = await self._run_query(
             "Chat_Complete_Turn",
             {
-                "principal_id": self.principal.user_id,
                 "graph_name": graph,
                 "conversation_id": data["conversation_id"],
                 "turn_id": data.get("turn_id") or trace.trace_id,
@@ -550,12 +587,11 @@ class PrincipalHistoryRepository(_QueryRepository):
                 "model_name": data.get("model") or "",
                 "content": content,
                 "response_time": float(data.get("response_time") or 0.0),
-                "answered_question": bool(
-                    data.get("answered_question") or False
-                ),
+                "answered_question": bool(data.get("answered_question") or False),
                 "response_type": data.get("response_type") or "",
                 "query_sources_json": query_sources_json,
                 "message_payload_hash": _payload_hash(message_hash_input),
+                "search_term_hashes": self._index_hashes(content),
                 "trace_id": trace.trace_id,
                 "request_id": trace.request_id,
                 "trace_status": trace.status,
@@ -563,20 +599,10 @@ class PrincipalHistoryRepository(_QueryRepository):
                 "provenance_json": provenance_json,
                 "steps_json": steps_json,
                 "trace_truncated": trace.truncated,
-                "trace_payload_hash": _payload_hash(
-                    {
-                        "trace": trace_data,
-                        "provenance": provenance,
-                        "steps": steps_payload,
-                        "truncated": trace.truncated,
-                    }
-                ),
+                "trace_payload_hash": trace_payload_hash,
                 "event_time": event_time,
                 "expires_at": trace.expires_at
-                or (
-                    event_time
-                    + self.settings.retention_days * 24 * 60 * 60
-                ),
+                or (event_time + self.settings.trace_retention_days * 24 * 60 * 60),
             },
         )
         self._require_mutation(raw)
@@ -602,18 +628,14 @@ class PrincipalHistoryRepository(_QueryRepository):
             raw = self._run_query_sync(
                 "Chat_List_My_Conversations",
                 {
-                    "principal_id": self.principal.user_id,
                     "graph_name": graph,
-                    "cursor_updated_at": int(
-                        decoded.get("updated_at") or 0
-                    ),
+                    "cursor_updated_at": int(decoded.get("updated_at") or 0),
                     "cursor_id": str(decoded.get("id") or ""),
                     "page_size": size,
                 },
             )
             all_items.extend(
-                _conversation_api(row, self.principal)
-                for row in _rows(raw, "rows")
+                _conversation_api(row, self.principal) for row in _rows(raw, "rows")
             )
         all_items.sort(
             key=lambda item: (
@@ -654,9 +676,7 @@ class PrincipalHistoryRepository(_QueryRepository):
     def list_conversations_for_agent(
         self, *, cursor: str | None = None, limit: int | None = None
     ) -> ConversationPage:
-        return self._list_conversations_sync(
-            cursor=cursor, limit=limit, agent=True
-        )
+        return self._list_conversations_sync(cursor=cursor, limit=limit, agent=True)
 
     def _get_conversation_sync(
         self,
@@ -673,7 +693,6 @@ class PrincipalHistoryRepository(_QueryRepository):
             raw = self._run_query_sync(
                 "Chat_Get_My_Conversation",
                 {
-                    "principal_id": self.principal.user_id,
                     "graph_name": graph,
                     "conversation_id": conversation_id,
                     "after_sequence": after_sequence,
@@ -731,13 +750,19 @@ class PrincipalHistoryRepository(_QueryRepository):
             ),
         )
 
-    async def load_agent_history(
-        self, conversation_id: str
-    ) -> list[dict[str, str]]:
-        messages, _, _ = await self.get_conversation(
-            conversation_id,
-            limit=self.settings.max_page_size,
+    async def load_agent_history(self, conversation_id: str) -> list[dict[str, str]]:
+        raw = await self._run_query(
+            "Chat_Get_My_Recent_Context",
+            {
+                "graph_name": self._graph_candidates()[0],
+                "conversation_id": conversation_id,
+                "message_limit": self.settings.context_max_turns * 2,
+            },
         )
+        if not _rows(raw, "conversation"):
+            raise HistoryNotFoundError("Conversation not found")
+        messages = [_message_api(row) for row in _rows(raw, "rows")]
+        messages.reverse()
         users = {
             message["message_id"]: message
             for message in messages
@@ -758,7 +783,11 @@ class PrincipalHistoryRepository(_QueryRepository):
                     "update_ts": message.get("update_ts"),
                 }
             )
-        return history
+        return bound_turns(
+            history,
+            max_turns=self.settings.context_max_turns,
+            token_budget=self.settings.effective_context_token_budget,
+        )
 
     def _search_messages_sync(
         self,
@@ -768,31 +797,53 @@ class PrincipalHistoryRepository(_QueryRepository):
         limit: int | None = None,
         agent: bool = False,
     ) -> ConversationPage:
-        normalized = " ".join((query or "").split())
-        if not normalized:
-            raise ValueError("Search text is required")
-        if len(normalized.encode("utf-8")) > 1024:
-            raise HistoryPayloadTooLargeError(
-                "Search text exceeds 1024 bytes"
+        try:
+            tokens = search_tokens(
+                query,
+                max_bytes=self.settings.search_max_bytes,
+                max_terms=self.settings.search_max_terms,
             )
-        size = self.settings.clamp_page_size(limit, agent=agent)
+        except ValueError as exc:
+            if "bytes" in str(exc):
+                raise HistoryPayloadTooLargeError(str(exc)) from exc
+            raise
+        size = min(
+            self.settings.clamp_page_size(limit, agent=agent),
+            10 if agent else 20,
+        )
+        term_hashes = owner_scoped_term_hashes(
+            self._identity_sync()["scope_id"], tokens
+        )
         decoded = _decode_cursor(cursor)
         items: list[dict[str, Any]] = []
         for graph in self._graph_candidates():
-            raw = self._run_query_sync(
-                "Chat_Search_My_Messages",
-                {
-                    "principal_id": self.principal.user_id,
-                    "graph_name": graph,
-                    "search_text": normalized,
-                    "before_created_at": int(
-                        decoded.get("created_at") or 0
-                    ),
-                    "before_id": str(decoded.get("id") or ""),
-                    "page_size": size,
-                },
-            )
+            customize = getattr(self.connection, "customizeHeader", None)
+            if customize:
+                customize(
+                    timeout=self.settings.search_timeout_seconds * 1000,
+                    responseSize=5_000_000,
+                )
+            try:
+                raw = self._run_query_sync(
+                    "Chat_Search_My_Messages",
+                    {
+                        "graph_name": graph,
+                        "term_hashes": term_hashes,
+                        "term_count": len(term_hashes),
+                        "before_created_at": int(decoded.get("created_at") or 0),
+                        "before_id": str(decoded.get("id") or ""),
+                        "page_size": size,
+                        "candidate_cap": self.settings.search_candidate_cap,
+                    },
+                )
+            finally:
+                if customize:
+                    customize(
+                        timeout=self.settings.timeout_seconds * 1000,
+                        responseSize=5_000_000,
+                    )
             items.extend(_message_api(row) for row in _rows(raw, "rows"))
+            truncated = bool(_payload(raw).get("truncated") or False)
         items.sort(
             key=lambda item: (
                 item.get("_created_at") or 0,
@@ -813,7 +864,11 @@ class PrincipalHistoryRepository(_QueryRepository):
             item.pop("_created_at", None)
             item.pop("_updated_at", None)
             item.pop("_sequence_no", None)
-        return ConversationPage(items=items, next_cursor=next_cursor)
+        return ConversationPage(
+            items=items,
+            next_cursor=next_cursor,
+            truncated=locals().get("truncated", False),
+        )
 
     async def list_feedback(
         self, *, cursor: str | None = None, limit: int | None = None
@@ -825,11 +880,8 @@ class PrincipalHistoryRepository(_QueryRepository):
             raw = await self._run_query(
                 "Chat_Get_My_Feedback",
                 {
-                    "principal_id": self.principal.user_id,
                     "graph_name": graph,
-                    "cursor_updated_at": int(
-                        decoded.get("updated_at") or 0
-                    ),
+                    "cursor_updated_at": int(decoded.get("updated_at") or 0),
                     "cursor_id": str(decoded.get("id") or ""),
                     "page_size": size,
                 },
@@ -867,9 +919,7 @@ class PrincipalHistoryRepository(_QueryRepository):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._executor,
-            lambda: self._search_messages_sync(
-                query, cursor=cursor, limit=limit
-            ),
+            lambda: self._search_messages_sync(query, cursor=cursor, limit=limit),
         )
 
     def search_messages_for_agent(
@@ -879,9 +929,7 @@ class PrincipalHistoryRepository(_QueryRepository):
         cursor: str | None = None,
         limit: int | None = None,
     ) -> ConversationPage:
-        return self._search_messages_sync(
-            query, cursor=cursor, limit=limit, agent=True
-        )
+        return self._search_messages_sync(query, cursor=cursor, limit=limit, agent=True)
 
     async def update_feedback(
         self,
@@ -897,7 +945,6 @@ class PrincipalHistoryRepository(_QueryRepository):
             raw = await self._run_query(
                 "Chat_Update_My_Feedback",
                 {
-                    "principal_id": self.principal.user_id,
                     "graph_name": graph,
                     "conversation_id": conversation_id,
                     "message_id": message_id,
@@ -910,19 +957,32 @@ class PrincipalHistoryRepository(_QueryRepository):
                 return
         raise HistoryNotFoundError("Message not found")
 
-    async def delete_conversation(self, conversation_id: str) -> None:
+    async def delete_conversation(self, conversation_id: str) -> dict[str, int]:
         for graph in self._graph_candidates():
             raw = await self._run_query(
                 "Chat_Delete_My_Conversation",
                 {
-                    "principal_id": self.principal.user_id,
                     "graph_name": graph,
                     "conversation_id": conversation_id,
-                    "event_time": epoch_now(),
                 },
             )
             if int(_payload(raw).get("deleted") or 0) > 0:
-                return
+                counts = {
+                    key: int(_payload(raw).get(key) or 0)
+                    for key in (
+                        "deleted",
+                        "messages_deleted",
+                        "traces_deleted",
+                        "steps_deleted",
+                        "terms_deleted",
+                    )
+                }
+                log_purge(
+                    actor=self.principal.user_id,
+                    conversation_id=conversation_id,
+                    counts=counts,
+                )
+                return counts
         raise HistoryNotFoundError("Conversation not found")
 
     async def get_trace(self, message_id: str) -> dict[str, Any]:
@@ -934,7 +994,6 @@ class PrincipalHistoryRepository(_QueryRepository):
             raw = await self._run_query(
                 "Chat_Get_My_Trace",
                 {
-                    "principal_id": self.principal.user_id,
                     "graph_name": graph,
                     "message_id": message_id,
                 },
@@ -946,9 +1005,7 @@ class PrincipalHistoryRepository(_QueryRepository):
             if not isinstance(data, dict):
                 data = {}
             data.setdefault("message_id", message_id)
-            data.setdefault(
-                "conversation_id", traces[0].get("conversation_id")
-            )
+            data.setdefault("conversation_id", traces[0].get("conversation_id"))
             data.setdefault("username", self.principal.user_id)
             data["truncated"] = bool(
                 data.get("truncated") or traces[0].get("truncated")
@@ -980,13 +1037,12 @@ class AdminHistoryRepository(_QueryRepository):
         raw = await self._run_query(
             "Chat_Get_All_Feedback_Admin",
             {
-                "cursor_updated_at": int(
-                    decoded.get("updated_at") or 0
-                ),
+                "cursor_updated_at": int(decoded.get("updated_at") or 0),
                 "cursor_id": str(decoded.get("id") or ""),
                 "page_size": size,
             },
         )
+        _require_privileged_status(raw)
         items = [_message_api(row) for row in _rows(raw, "rows")]
         next_cursor = None
         if len(items) >= size and items:
@@ -1003,17 +1059,62 @@ class AdminHistoryRepository(_QueryRepository):
             item.pop("_sequence_no", None)
         return ConversationPage(items=items, next_cursor=next_cursor)
 
+
+class MaintenanceHistoryRepository(_QueryRepository):
+    """Retention and cleanup operations under a maintenance-only session."""
+
+    def __init__(
+        self,
+        *,
+        connection: Any | None = None,
+        settings: HistorySettings | None = None,
+    ) -> None:
+        resolved = settings or HistorySettings.from_env()
+        super().__init__(
+            connection=connection
+            or create_job_history_connection("maintenance", settings=resolved),
+            settings=resolved,
+        )
+
     async def expire_traces(
         self, *, cutoff_epoch: int | None = None, batch_size: int = 500
     ) -> int:
         raw = await self._run_query(
-            "Chat_Expire_Traces_Admin",
+            "Chat_Expire_Traces_Maintenance",
             {
                 "cutoff_epoch": cutoff_epoch or epoch_now(),
                 "batch_size": max(1, min(int(batch_size), 500)),
             },
         )
-        return int(_payload(raw).get("expired") or 0)
+        return int(_require_privileged_status(raw).get("expired") or 0)
+
+    async def purge_inactive_conversations(
+        self, *, cutoff_epoch: int, batch_size: int = 500
+    ) -> int:
+        raw = await self._run_query(
+            "Chat_Purge_Inactive_Conversations_Maintenance",
+            {
+                "cutoff_epoch": cutoff_epoch,
+                "batch_size": max(1, min(int(batch_size), 500)),
+            },
+        )
+        return int(_require_privileged_status(raw).get("deleted") or 0)
+
+    async def cleanup_orphans(self, *, batch_size: int = 500) -> int:
+        raw = await self._run_query(
+            "Chat_Cleanup_Orphans_Maintenance",
+            {"batch_size": max(1, min(int(batch_size), 500))},
+        )
+        payload = _require_privileged_status(raw)
+        return sum(
+            int(payload.get(key) or 0)
+            for key in (
+                "messages_deleted",
+                "traces_deleted",
+                "steps_deleted",
+                "terms_deleted",
+            )
+        )
 
 
 def create_history_repository(
@@ -1036,9 +1137,11 @@ async def check_history_health(
     connection: Any | None = None,
     settings: HistorySettings | None = None,
 ) -> dict[str, Any]:
+    resolved = settings or HistorySettings.from_env()
     repository = _QueryRepository(
-        connection=connection,
-        settings=settings,
+        connection=connection
+        or create_job_history_connection("health", settings=resolved),
+        settings=resolved,
     )
     raw = await repository._run_query("Chat_History_Health", {})
     payload = _payload(raw)
@@ -1053,6 +1156,12 @@ def create_admin_history_repository(
     connection: Any | None = None,
     settings: HistorySettings | None = None,
 ) -> AdminHistoryRepository:
-    return AdminHistoryRepository(
-        principal, connection=connection, settings=settings
-    )
+    return AdminHistoryRepository(principal, connection=connection, settings=settings)
+
+
+def create_maintenance_history_repository(
+    *,
+    connection: Any | None = None,
+    settings: HistorySettings | None = None,
+) -> MaintenanceHistoryRepository:
+    return MaintenanceHistoryRepository(connection=connection, settings=settings)

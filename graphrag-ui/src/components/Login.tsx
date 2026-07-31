@@ -85,6 +85,12 @@ export function Login() {
 
       if (res.ok) {
         const data = await res.json();
+        if (!Array.isArray(data.graphs) || data.graphs.length === 0) {
+          setHint(
+            "This account is not assigned to a knowledge graph. Ask an administrator to grant graph access, then log in again."
+          );
+          return;
+        }
         sessionStorage.setItem("auth", authHeader);
         sessionStorage.setItem("site", JSON.stringify(data));
         // Server-resolved username works in every mode; fall back to

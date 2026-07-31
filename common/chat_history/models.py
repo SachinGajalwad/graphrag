@@ -92,3 +92,4 @@ class TraceEnvelope(BaseModel):
 class ConversationPage(BaseModel):
     items: list[dict[str, Any]] = Field(default_factory=list)
     next_cursor: str | None = None
+    truncated: bool = False

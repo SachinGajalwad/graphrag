@@ -109,10 +109,12 @@ class GetMyConversationArgs(BaseModel):
 
 class SearchMyMessagesArgs(BaseModel):
     query: str = Field(
-        min_length=1, max_length=1024, description="Text to search for."
+        min_length=1,
+        max_length=256,
+        description="One to eight normalized terms to search for.",
     )
     limit: Optional[int] = Field(
-        default=None, ge=1, le=20, description="Maximum matches to return."
+        default=None, ge=1, le=10, description="Maximum matches to return."
     )
     cursor: Optional[str] = Field(
         default=None, description="Opaque cursor from the previous result."

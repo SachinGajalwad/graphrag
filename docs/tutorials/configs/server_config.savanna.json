@@ -3,6 +3,8 @@
     "hostname": "${TIGERGRAPH_URL}",
     "restppPort": "443",
     "gsPort": "443",
+    "username": "${TIGERGRAPH_SERVICE_USERNAME}",
+    "password": "${TIGERGRAPH_SERVICE_PASSWORD}",
     "default_timeout": 300,
     "default_mem_threshold": 5000,
     "default_thread_limit": 8

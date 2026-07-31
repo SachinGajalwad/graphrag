@@ -1,0 +1,30 @@
+CREATE OR REPLACE DISTRIBUTED QUERY Chat_Verify_Purge_Admin(
+    STRING conversation_id
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@conversations;
+    SumAccum<INT> @@messages;
+    SumAccum<INT> @@traces;
+    SumAccum<INT> @@steps;
+    STRING status = "forbidden";
+    IF is_granted_to_current_roles("GraphRAGChatHistoryAdmin") THEN
+        all_conversations = {ChatConversation.*};
+        conversations = SELECT c FROM all_conversations:c
+            WHERE c.conversation_id == conversation_id
+            ACCUM @@conversations += 1;
+        messages = SELECT m
+            FROM conversations:c -(HAS_MESSAGE>:e)- ChatMessage:m
+            ACCUM @@messages += 1;
+        traces = SELECT t
+            FROM messages:m -(HAS_TRACE>:e)- ChatTrace:t
+            ACCUM @@traces += 1;
+        steps = SELECT s
+            FROM traces:t -(HAS_STEP>:e)- ChatTraceStep:s
+            ACCUM @@steps += 1;
+        status = "ok";
+    END;
+    PRINT status AS status;
+    PRINT @@conversations AS conversations;
+    PRINT @@messages AS messages;
+    PRINT @@traces AS traces;
+    PRINT @@steps AS steps;
+}

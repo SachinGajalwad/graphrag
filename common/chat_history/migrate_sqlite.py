@@ -14,10 +14,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .indexing import index_term_hashes
+from .provision import provision_history_user
 from .repository import (
     HistoryConflictError,
-    _default_connection,
     _payload,
+    create_job_history_connection,
 )
 from .settings import HistorySettings
 
@@ -60,6 +62,8 @@ def migrate_sqlite(
     dry_run: bool = False,
     backup: bool = True,
     connection: Any | None = None,
+    provision_connection: Any | None = None,
+    identity_map: dict[str, dict[str, str]] | None = None,
     settings: HistorySettings | None = None,
 ) -> dict[str, int | str | bool]:
     path = Path(db_path).expanduser().resolve()
@@ -74,14 +78,10 @@ def migrate_sqlite(
     with sqlite3.connect(path) as db:
         db.row_factory = sqlite3.Row
         conversations = [
-            row
-            for row in _load_rows(db, "conversations")
-            if not row.get("deleted_at")
+            row for row in _load_rows(db, "conversations") if not row.get("deleted_at")
         ]
         messages = [
-            row
-            for row in _load_rows(db, "messages")
-            if not row.get("deleted_at")
+            row for row in _load_rows(db, "messages") if not row.get("deleted_at")
         ]
 
     owners = {
@@ -108,7 +108,15 @@ def migrate_sqlite(
             "backup": "",
         }
 
-    conn = connection or _default_connection(settings)
+    conn = connection or create_job_history_connection("maintenance", settings=settings)
+    identities = dict(identity_map or {})
+    for owner in sorted(set(owners.values())):
+        if owner and owner not in identities:
+            identities[owner] = provision_history_user(
+                owner,
+                connection=provision_connection,
+                settings=settings,
+            )
     imported = 0
     replayed = 0
     per_conversation_sequence: dict[str, int] = {}
@@ -121,6 +129,7 @@ def migrate_sqlite(
                 row.get("message_id"),
             )
             continue
+        identity = identities[owner]
         sequence = per_conversation_sequence.get(conversation_id, 0)
         per_conversation_sequence[conversation_id] = sequence + 1
         message_id = str(row.get("message_id") or "")
@@ -136,13 +145,14 @@ def migrate_sqlite(
         raw = conn.runInstalledQuery(
             "Chat_Import_Legacy_Message",
             params={
-                "principal_id": owner,
+                "owner_role": identity["owner_role"],
+                "scope_id": identity["scope_id"],
                 "graph_name": default_graph,
                 "conversation_id": conversation_id,
                 "conversation_title": titles.get(conversation_id, ""),
                 "conversation_hash": _hash(
                     {
-                        "principal_id": owner,
+                        "principal_hash": _hash(owner),
                         "graph_name": default_graph,
                         "conversation_id": conversation_id,
                     }
@@ -150,9 +160,7 @@ def migrate_sqlite(
                 "message_id": message_id,
                 "parent_message_id": str(row.get("parent_id") or ""),
                 "role_name": str(row.get("role") or ""),
-                "model_name": str(
-                    row.get("model_name") or row.get("model") or ""
-                ),
+                "model_name": str(row.get("model_name") or row.get("model") or ""),
                 "content": str(row.get("content") or ""),
                 "response_time": float(row.get("response_time") or 0.0),
                 "feedback": int(row.get("feedback") or 0),
@@ -161,6 +169,11 @@ def migrate_sqlite(
                 "created_at": created_at,
                 "updated_at": updated_at,
                 "payload_hash": _hash(message_payload),
+                "search_term_hashes": index_term_hashes(
+                    identity["scope_id"],
+                    str(row.get("content") or ""),
+                    max_terms=settings.search_max_index_terms,
+                ),
             },
         )
         status = str(_payload(raw).get("status") or "")
@@ -183,6 +196,16 @@ def migrate_sqlite(
         "messages": len(messages),
         "imported": imported,
         "replayed": replayed,
+        "content_hash": _hash(
+            [
+                {
+                    "conversation_id": row.get("conversation_id"),
+                    "message_id": row.get("message_id"),
+                    "content": row.get("content"),
+                }
+                for row in messages
+            ]
+        ),
         "backup": str(backup_path) if backup else "",
     }
 

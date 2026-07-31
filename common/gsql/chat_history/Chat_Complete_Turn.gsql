@@ -1,9 +1,4 @@
-/*
- * Persist the assistant response and its trace after verifying that the
- * principal owns the graph-bound conversation and originating user message.
- */
 CREATE OR REPLACE DISTRIBUTED QUERY Chat_Complete_Turn(
-    STRING principal_id,
     STRING graph_name,
     STRING conversation_id,
     STRING turn_id,
@@ -16,6 +11,7 @@ CREATE OR REPLACE DISTRIBUTED QUERY Chat_Complete_Turn(
     STRING response_type,
     STRING query_sources_json,
     STRING message_payload_hash,
+    SET<STRING> search_term_hashes,
     STRING trace_id,
     STRING request_id,
     STRING trace_status,
@@ -26,138 +22,112 @@ CREATE OR REPLACE DISTRIBUTED QUERY Chat_Complete_Turn(
     STRING trace_payload_hash,
     UINT event_time,
     UINT expires_at
-) FOR GRAPH GraphRAGChatHistory SYNTAX v2 {
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@identity_count;
     SumAccum<INT> @@owned_count;
-    SumAccum<INT> @@user_message_count;
+    SumAccum<INT> @@user_count;
     SumAccum<INT> @@assistant_count;
-    SumAccum<INT> @@trace_count;
-    SumAccum<INT> @@global_assistant_count;
-    SumAccum<INT> @@global_trace_count;
     STRING status = "not_found";
 
-    owner_seed = {ChatUser.*};
+    users = {ChatUser.*};
+    identity = SELECT u FROM users:u ACCUM @@identity_count += 1 LIMIT 2;
     owned = SELECT c
-            FROM owner_seed:u -(OWNS_CONVERSATION>:e)- ChatConversation:c
-            WHERE u.user_id == principal_id
-              AND c.conversation_id == conversation_id
-              AND c.graph_name == graph_name
-              AND c.status != "deleted"
-            ACCUM @@owned_count += 1;
-
+        FROM identity:u -(OWNS_CONVERSATION>:e)- ChatConversation:c
+        WHERE c.conversation_id == conversation_id
+          AND c.graph_name == graph_name
+        ACCUM @@owned_count += 1;
     user_message = SELECT m
-            FROM owned:c -(HAS_MESSAGE>:e)- ChatMessage:m
-            WHERE m.message_id == user_message_id
-              AND m.turn_id == turn_id
-              AND m.role == "user"
-            ACCUM @@user_message_count += 1;
+        FROM owned:c -(HAS_MESSAGE>:e)- ChatMessage:m
+        WHERE m.message_id == user_message_id
+          AND m.turn_id == turn_id AND m.role == "user"
+        ACCUM @@user_count += 1;
+    assistant = SELECT m
+        FROM owned:c -(HAS_MESSAGE>:e)- ChatMessage:m
+        WHERE m.message_id == assistant_message_id
+        ACCUM @@assistant_count += 1;
 
-    assistant_message = SELECT m
-            FROM owned:c -(HAS_MESSAGE>:e)- ChatMessage:m
-            WHERE m.message_id == assistant_message_id
-            ACCUM @@assistant_count += 1;
-
-    all_messages = {ChatMessage.*};
-    global_assistant = SELECT m
-            FROM all_messages:m
-            WHERE m.message_id == assistant_message_id
-            ACCUM @@global_assistant_count += 1;
-
-    all_traces = {ChatTrace.*};
-    global_trace = SELECT t
-            FROM all_traces:t
-            WHERE t.trace_id == trace_id
-            ACCUM @@global_trace_count += 1;
-
-    IF @@owned_count > 0 AND @@user_message_count > 0 THEN
-        IF @@assistant_count == 0
-           AND @@global_assistant_count == 0
-           AND @@global_trace_count == 0 THEN
+    IF @@identity_count == 1 AND @@owned_count == 1 AND @@user_count == 1 THEN
+        IF @@assistant_count == 0 THEN
             append_response = SELECT c FROM owned:c
-                POST-ACCUM
+                ACCUM
                     INSERT INTO ChatMessage VALUES (
-                        assistant_message_id, conversation_id, turn_id,
-                        c.next_sequence, user_message_id, "system", content,
-                        model_name, response_time, answered_question,
+                        c.scope_id + ":" + assistant_message_id,
+                        assistant_message_id, conversation_id, c.owner_role,
+                        turn_id, c.next_sequence, user_message_id, "system",
+                        content, model_name, response_time, answered_question,
                         response_type, query_sources_json, 0, "", event_time,
                         event_time, message_payload_hash
                     ),
                     INSERT INTO HAS_MESSAGE VALUES (
-                        conversation_id, assistant_message_id
+                        c.conversation_key,
+                        c.scope_id + ":" + assistant_message_id
                     ),
                     INSERT INTO REPLIES_TO VALUES (
-                        assistant_message_id, user_message_id
+                        c.scope_id + ":" + assistant_message_id,
+                        c.scope_id + ":" + user_message_id
                     ),
                     INSERT INTO ChatTrace VALUES (
+                        c.scope_id + ":" + trace_id,
                         trace_id, conversation_id, assistant_message_id,
-                        request_id, trace_status, response_type, response_time,
-                        trace_json, provenance_json, trace_truncated, event_time,
-                        expires_at, trace_payload_hash
+                        c.owner_role, request_id, trace_status, response_type,
+                        response_time, trace_json, provenance_json,
+                        trace_truncated, event_time, expires_at,
+                        trace_payload_hash
                     ),
                     INSERT INTO HAS_TRACE VALUES (
-                        assistant_message_id, trace_id
-                    ),
+                        c.scope_id + ":" + assistant_message_id,
+                        c.scope_id + ":" + trace_id
+                    )
+                POST-ACCUM
                     c.next_sequence = c.next_sequence + 1,
-                    c.last_message_id = assistant_message_id,
+                    c.last_message_key =
+                        c.scope_id + ":" + assistant_message_id,
                     c.updated_at = event_time;
             status = "created";
-        ELSE IF @@assistant_count > 0 THEN
-            existing_trace = SELECT t
-                FROM assistant_message:m -(HAS_TRACE>:e)- ChatTrace:t
-                WHERE t.trace_id == trace_id
-                ACCUM @@trace_count += 1;
-            replay = SELECT m FROM assistant_message:m
-                POST-ACCUM
-                    IF m.payload_hash == message_payload_hash
-                       AND @@trace_count == 1 THEN
-                        status = "replayed"
-                    ELSE
-                        status = "conflict"
-                    END;
-            trace_replay = SELECT t FROM existing_trace:t
-                POST-ACCUM
-                    IF t.payload_hash != trace_payload_hash THEN
-                        status = "conflict"
-                    END;
         ELSE
-            status = "conflict";
+            replay = SELECT m FROM assistant:m POST-ACCUM
+                IF m.payload_hash == message_payload_hash THEN
+                    status = "replayed"
+                ELSE
+                    status = "conflict"
+                END;
+        END;
+
+        IF status == "created" OR status == "replayed" THEN
+            index_message = SELECT u FROM identity:u POST-ACCUM
+                FOREACH term_hash IN search_term_hashes DO
+                    INSERT INTO ChatSearchTerm VALUES (
+                        u.scope_id + ":" + term_hash,
+                        term_hash, u.owner_role, event_time
+                    ),
+                    INSERT INTO TERM_HAS_MESSAGE VALUES (
+                        u.scope_id + ":" + term_hash,
+                        u.scope_id + ":" + assistant_message_id
+                    )
+                END;
         END;
     END;
 
-    IF (status == "created" OR status == "replayed") AND steps_json != "" THEN
+    IF status == "created" AND steps_json != "" THEN
         JSONARRAY steps = parse_json_array(steps_json);
         FOREACH i IN RANGE[0, steps.size() - 1] DO
             JSONOBJECT step = steps.getJsonObject(i);
-            STRING step_id = step.getString("step_id");
-            INSERT INTO ChatTraceStep VALUES (
-                step_id,
-                trace_id,
-                step.getInt("ordinal"),
-                step.getString("step_type"),
-                step.getString("tool_name"),
-                step.getString("status"),
-                step.getDouble("duration"),
-                step.getString("input_summary"),
-                step.getString("output_summary"),
-                step.getString("error_summary"),
-                step.getString("depends_on_json"),
-                event_time
-            );
-            INSERT INTO HAS_STEP VALUES (trace_id, step_id);
-        END;
-
-        FOREACH i IN RANGE[0, steps.size() - 1] DO
-            JSONOBJECT step = steps.getJsonObject(i);
-            STRING step_id = step.getString("step_id");
-            JSONARRAY dependencies = parse_json_array(
-                step.getString("depends_on_json")
-            );
-            IF dependencies.size() > 0 THEN
-                FOREACH j IN RANGE[0, dependencies.size() - 1] DO
-                    INSERT INTO DEPENDS_ON VALUES (
-                        step_id, dependencies.getString(j)
-                    );
-                END;
-            END;
+            add_step = SELECT u FROM identity:u POST-ACCUM
+                INSERT INTO ChatTraceStep VALUES (
+                    u.scope_id + ":" + step.getString("step_id"),
+                    step.getString("step_id"), trace_id, u.owner_role,
+                    step.getInt("ordinal"), step.getString("step_type"),
+                    step.getString("tool_name"), step.getString("status"),
+                    step.getDouble("duration"),
+                    step.getString("input_summary"),
+                    step.getString("output_summary"),
+                    step.getString("error_summary"),
+                    step.getString("depends_on_json"), event_time
+                ),
+                INSERT INTO HAS_STEP VALUES (
+                    u.scope_id + ":" + trace_id,
+                    u.scope_id + ":" + step.getString("step_id")
+                );
         END;
     END;
 

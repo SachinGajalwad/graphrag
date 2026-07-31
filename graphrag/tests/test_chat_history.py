@@ -10,8 +10,12 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest.mock import patch
 
-from common.config_env import resolve_environment_placeholders
-from common.db.connection_utils import normalize_restpp_url
+from common.chat_history.indexing import (
+    index_term_hashes,
+    normalize_tokens,
+    search_tokens,
+)
+from common.chat_history.memory import bound_turns, estimate_tokens
 from common.chat_history.migrate_sqlite import migrate_sqlite
 from common.chat_history.models import (
     HistoryMessage,
@@ -19,6 +23,7 @@ from common.chat_history.models import (
     TraceStep,
 )
 from common.chat_history.principal import HistoryPrincipal
+from common.chat_history.provision import principal_hash
 from common.chat_history.redaction import (
     build_trace_steps,
     prepare_query_sources,
@@ -27,11 +32,17 @@ from common.chat_history.redaction import (
     truncate_utf8,
 )
 from common.chat_history.repository import (
+    HistoryConfigurationError,
     HistoryConflictError,
     HistoryNotFoundError,
+    MaintenanceHistoryRepository,
     PrincipalHistoryRepository,
+    create_history_connection,
 )
+from common.chat_history.retention import run_retention
 from common.chat_history.settings import HistorySettings, load_database_config
+from common.config_env import resolve_environment_placeholders
+from common.db.connection_utils import normalize_restpp_url
 
 
 class FakeConnection:
@@ -73,6 +84,20 @@ def _principal(*, superuser=False):
     )
 
 
+def _identity_response():
+    return {
+        "identity": [
+            {
+                "attributes": {
+                    "owner_role": "grh_u_0123456789abcdef",
+                    "scope_id": "0123456789abcdef",
+                }
+            }
+        ],
+        "visible_identity_count": 1,
+    }
+
+
 class PrincipalTests(unittest.TestCase):
     def test_principal_is_immutable_and_hides_operational_graph(self):
         principal = _principal()
@@ -91,6 +116,10 @@ class PrincipalTests(unittest.TestCase):
                 connection=FakeConnection(),
                 settings=_settings(),
             )
+
+    def test_provisioning_rejects_gsql_username_injection(self):
+        with self.assertRaisesRegex(ValueError, "username"):
+            principal_hash("alice\nGRANT ROLE superuser TO alice")
 
 
 class HistoryMessageTests(unittest.TestCase):
@@ -112,6 +141,22 @@ class HistoryMessageTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_caller_scoped_connection_has_no_environment_fallback(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "CHAT_HISTORY_TG_USERNAME": "legacy-runtime",
+                "CHAT_HISTORY_TG_PASSWORD": "legacy-password",
+            },
+            clear=False,
+        ), self.assertRaisesRegex(
+            HistoryConfigurationError, "Caller-scoped"
+        ):
+            create_history_connection(
+                graph_name="GraphRAGChatHistoryV2",
+                timeout_seconds=10,
+            )
+
     def test_database_config_loads_without_application_config_import(self):
         config = {
             "db_config": {
@@ -160,6 +205,20 @@ class SettingsTests(unittest.TestCase):
                 load_database_config()["hostname"],
                 "https://example.invalid",
             )
+
+    def test_history_database_config_does_not_inherit_service_identity(self):
+        config = {
+            "db_config": {
+                "hostname": "https://example.invalid",
+                "username": "${UNSET_SERVICE_USERNAME}",
+                "password": "${UNSET_SERVICE_PASSWORD}",
+            }
+        }
+        with patch.dict(
+            "os.environ", {"SERVER_CONFIG": json.dumps(config)}, clear=False
+        ):
+            resolved = load_database_config()
+        self.assertEqual(resolved, {"hostname": "https://example.invalid"})
 
     def test_missing_environment_reference_fails_without_leaking_values(self):
         with self.assertRaisesRegex(
@@ -266,7 +325,10 @@ class RedactionTests(unittest.TestCase):
 class RepositoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_begin_turn_uses_bound_principal_and_reusable_ids(self):
         connection = FakeConnection(
-            {"Chat_Begin_Turn": [{"status": "created"}]}
+            {
+                "Chat_Get_Current_Identity": [_identity_response()],
+                "Chat_Begin_Turn": [{"status": "created"}],
+            }
         )
         repository = PrincipalHistoryRepository(
             _principal(),
@@ -286,17 +348,22 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
             event_time=100,
         )
         self.assertEqual(result["status"], "created")
-        query_name, params = connection.calls[0]
+        self.assertEqual(connection.calls[0][0], "Chat_Get_Current_Identity")
+        query_name, params = connection.calls[1]
         self.assertEqual(query_name, "Chat_Begin_Turn")
-        self.assertEqual(params["principal_id"], "alice")
+        self.assertNotIn("principal_id", params)
         self.assertEqual(params["graph_name"], "KnowledgeGraph")
         self.assertEqual(params["turn_id"], "turn-1")
+        self.assertTrue(params["search_term_hashes"])
         self.assertNotIn("username", params)
         self.assertNotIn("password", params)
 
     async def test_idempotency_collision_is_typed(self):
         connection = FakeConnection(
-            {"Chat_Begin_Turn": [{"status": "conflict"}]}
+            {
+                "Chat_Get_Current_Identity": [_identity_response()],
+                "Chat_Begin_Turn": [{"status": "conflict"}],
+            }
         )
         repository = PrincipalHistoryRepository(
             _principal(),
@@ -377,7 +444,10 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_complete_turn_serializes_only_bounded_redacted_data(self):
         connection = FakeConnection(
-            {"Chat_Complete_Turn": [{"status": "created"}]}
+            {
+                "Chat_Get_Current_Identity": [_identity_response()],
+                "Chat_Complete_Turn": [{"status": "created"}],
+            }
         )
         repository = PrincipalHistoryRepository(
             _principal(),
@@ -418,7 +488,7 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
             event_time=100,
         )
         self.assertEqual(result["status"], "created")
-        _, params = connection.calls[0]
+        _, params = connection.calls[1]
         sources = json.loads(params["query_sources_json"])
         trace = json.loads(params["trace_json"])
         provenance = json.loads(params["provenance_json"])
@@ -432,6 +502,8 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
             len(steps[0]["output_summary"].encode("utf-8")), 32
         )
         self.assertTrue(params["trace_truncated"])
+        self.assertEqual(len(params["trace_payload_hash"]), 64)
+        self.assertEqual(len(params["message_payload_hash"]), 64)
 
     async def test_trace_requires_owner_who_is_also_superuser(self):
         denied_connection = FakeConnection()
@@ -511,8 +583,79 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(result["messages"], 1)
 
 
+class RetentionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_maintenance_role_denial_is_not_reported_as_empty_success(self):
+        repository = MaintenanceHistoryRepository(
+            connection=FakeConnection(
+                {
+                    "Chat_Expire_Traces_Maintenance": [
+                        {"status": "forbidden", "expired": 0}
+                    ]
+                }
+            ),
+            settings=_settings(),
+        )
+        with self.assertRaises(PermissionError):
+            await repository.expire_traces(
+                cutoff_epoch=2_000_000_000, batch_size=500
+            )
+
+    async def test_fixed_clock_cutoff_and_bounded_retry_batches(self):
+        class Repository:
+            def __init__(self):
+                self.trace_counts = iter((500, 0))
+                self.conversation_counts = iter((500, 1))
+                self.orphan_counts = iter((0,))
+                self.calls = []
+
+            async def expire_traces(self, *, cutoff_epoch, batch_size):
+                self.calls.append(("trace", cutoff_epoch, batch_size))
+                return next(self.trace_counts)
+
+            async def purge_inactive_conversations(
+                self, *, cutoff_epoch, batch_size
+            ):
+                self.calls.append(
+                    ("conversation", cutoff_epoch, batch_size)
+                )
+                return next(self.conversation_counts)
+
+            async def cleanup_orphans(self, *, batch_size):
+                self.calls.append(("orphan", 0, batch_size))
+                return next(self.orphan_counts)
+
+        now = 2_000_000_000
+        repository = Repository()
+        settings = _settings(
+            trace_retention_days=30,
+            conversation_retention_days=90,
+            maintenance_batch_size=500,
+        )
+        with patch(
+            "common.chat_history.retention.HistorySettings.from_env",
+            return_value=settings,
+        ):
+            result = await run_retention(
+                now_epoch=now, repository=repository
+            )
+        self.assertEqual(
+            result, {"traces": 500, "conversations": 501, "orphans": 0}
+        )
+        self.assertEqual(
+            [
+                call[1]
+                for call in repository.calls
+                if call[0] == "conversation"
+            ],
+            [now - 90 * 24 * 60 * 60] * 2,
+        )
+        self.assertTrue(
+            all(call[2] == 500 for call in repository.calls)
+        )
+
+
 class GSQLAuthorizationTests(unittest.TestCase):
-    def test_every_user_query_is_principal_and_owner_scoped(self):
+    def test_every_user_query_derives_identity_from_row_policy(self):
         query_dir = (
             Path(__file__).resolve().parents[2]
             / "common"
@@ -524,6 +667,7 @@ class GSQLAuthorizationTests(unittest.TestCase):
             "Chat_Complete_Turn.gsql",
             "Chat_List_My_Conversations.gsql",
             "Chat_Get_My_Conversation.gsql",
+            "Chat_Get_My_Recent_Context.gsql",
             "Chat_Search_My_Messages.gsql",
             "Chat_Get_My_Feedback.gsql",
             "Chat_Update_My_Feedback.gsql",
@@ -533,9 +677,109 @@ class GSQLAuthorizationTests(unittest.TestCase):
         for filename in user_queries:
             source = (query_dir / filename).read_text(encoding="utf-8")
             with self.subTest(filename=filename):
-                self.assertIn("STRING principal_id", source)
-                self.assertIn("OWNS_CONVERSATION", source)
-                self.assertIn("u.user_id == principal_id", source)
+                self.assertNotIn("principal_id", source)
+                self.assertIn("GraphRAGChatHistoryV2", source)
+                if filename == "Chat_Search_My_Messages.gsql":
+                    self.assertIn("ChatSearchTerm", source)
+                    self.assertNotIn(" LIKE ", source)
+                    self.assertNotIn("{ChatMessage.*}", source)
+                else:
+                    self.assertIn("OWNS_CONVERSATION", source)
+
+    def test_privileged_queries_have_database_role_guards(self):
+        query_dir = (
+            Path(__file__).resolve().parents[2]
+            / "common"
+            / "gsql"
+            / "chat_history"
+        )
+        expectations = {
+            "Chat_Get_All_Feedback_Admin.gsql":
+                "GraphRAGChatHistoryAdmin",
+            "Chat_Expire_Traces_Maintenance.gsql":
+                "GraphRAGChatHistoryMaintenance",
+            "Chat_Purge_Inactive_Conversations_Maintenance.gsql":
+                "GraphRAGChatHistoryMaintenance",
+            "Chat_Cleanup_Orphans_Maintenance.gsql":
+                "GraphRAGChatHistoryMaintenance",
+        }
+        for filename, role in expectations.items():
+            with self.subTest(filename=filename):
+                source = (query_dir / filename).read_text(encoding="utf-8")
+                self.assertIn("is_granted_to_current_roles", source)
+                self.assertIn(role, source)
+
+    def test_complete_turn_does_not_read_protected_trace_vertices(self):
+        query_dir = (
+            Path(__file__).resolve().parents[2]
+            / "common"
+            / "gsql"
+            / "chat_history"
+        )
+        source = (query_dir / "Chat_Complete_Turn.gsql").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("ChatTrace:t", source)
+        self.assertNotIn("@@trace_count", source)
+
+    def test_trace_query_has_database_superuser_guard(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "common"
+            / "gsql"
+            / "chat_history"
+            / "Chat_Get_My_Trace.gsql"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            'is_granted_to_current_roles("superuser")', source
+        )
+
+    def test_delete_query_is_hard_delete_with_verifiable_counts(self):
+        source = (
+            Path(__file__).resolve().parents[2]
+            / "common"
+            / "gsql"
+            / "chat_history"
+            / "Chat_Delete_My_Conversation.gsql"
+        ).read_text(encoding="utf-8")
+        for variable in ("s", "t", "m", "c"):
+            with self.subTest(variable=variable):
+                self.assertIn(f"DELETE({variable})", source)
+        for count in (
+            "messages_deleted",
+            "traces_deleted",
+            "steps_deleted",
+            "terms_deleted",
+        ):
+            self.assertIn(f"AS {count}", source)
+
+
+class SearchAndMemoryLimitTests(unittest.TestCase):
+    def test_index_is_nfkc_lower_bounded_and_owner_scoped(self):
+        self.assertEqual(normalize_tokens("ＦＲＡＵＤ Fraud card"), ["fraud", "card"])
+        with self.assertRaisesRegex(ValueError, "at most 8"):
+            search_tokens("one two three four five six seven eight nine")
+        alice = index_term_hashes("alice-scope", "Fraud card")
+        bob = index_term_hashes("bob-scope", "Fraud card")
+        self.assertNotEqual(alice, bob)
+        self.assertTrue(all(len(value) == 64 for value in alice))
+
+    def test_five_hundred_turns_are_bounded_by_turns_and_tokens(self):
+        turns = [
+            {"query": f"question {index}", "response": "answer " * 20}
+            for index in range(500)
+        ]
+        result = bound_turns(turns, max_turns=12, token_budget=4096)
+        self.assertLessEqual(len(result), 12)
+        self.assertLessEqual(
+            sum(
+                estimate_tokens(item["query"])
+                + estimate_tokens(item["response"])
+                for item in result
+            ),
+            4096,
+        )
+        self.assertEqual(result[-1]["query"], "question 499")
 
 
 if __name__ == "__main__":

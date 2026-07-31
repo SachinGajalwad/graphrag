@@ -49,10 +49,20 @@ def load_database_config() -> dict[str, Any]:
         raise ValueError(f"Unable to load SERVER_CONFIG: {exc}") from exc
 
     if not isinstance(server_config, dict):
-        raise ValueError("SERVER_CONFIG must contain a JSON object")
-    db_config = resolve_environment_placeholders(server_config.get("db_config"))
-    if not isinstance(db_config, dict):
-        raise ValueError("db_config is not found in SERVER_CONFIG")
+        raise TypeError("SERVER_CONFIG must contain a JSON object")
+    raw_db_config = server_config.get("db_config")
+    if not isinstance(raw_db_config, dict):
+        raise TypeError("db_config is not found in SERVER_CONFIG")
+    # History sessions always receive credentials explicitly from the caller
+    # or isolated job environment. Do not resolve or inherit the knowledge-
+    # graph service identity from the shared endpoint configuration.
+    endpoint_config = {
+        key: value
+        for key, value in raw_db_config.items()
+        if str(key).lower()
+        not in {"username", "password", "token", "apitoken", "secret"}
+    }
+    db_config = resolve_environment_placeholders(endpoint_config)
     if not str(db_config.get("hostname", "")).strip():
         raise ValueError("db_config.hostname is required")
     return dict(db_config)
@@ -60,14 +70,25 @@ def load_database_config() -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class HistorySettings:
-    graph_name: str = "GraphRAGChatHistory"
-    runtime_token: str = ""
-    runtime_username: str = ""
-    runtime_password: str = ""
-    retention_days: int = 30
+    graph_name: str = "GraphRAGChatHistoryV2"
+    trace_retention_days: int = 30
+    conversation_retention_days: int = 90
     default_page_size: int = 50
     max_page_size: int = 200
-    agent_page_size: int = 20
+    agent_page_size: int = 10
+    context_max_turns: int = 12
+    context_token_budget: int = 4096
+    context_window_fraction_percent: int = 20
+    model_context_window: int = 128_000
+    history_tool_max_calls: int = 3
+    history_tool_max_messages: int = 20
+    history_tool_token_budget: int = 2_000
+    search_max_bytes: int = 256
+    search_max_terms: int = 8
+    search_max_index_terms: int = 128
+    search_candidate_cap: int = 500
+    search_timeout_seconds: int = 2
+    maintenance_batch_size: int = 500
     max_message_bytes: int = 256 * 1024
     max_trace_bytes: int = 512 * 1024
     max_step_summary_bytes: int = 16 * 1024
@@ -77,8 +98,8 @@ class HistorySettings:
     transient_attempts: int = 2
 
     @classmethod
-    def from_env(cls) -> "HistorySettings":
-        graph_name = os.getenv("CHAT_HISTORY_GRAPH", "GraphRAGChatHistory")
+    def from_env(cls) -> HistorySettings:
+        graph_name = os.getenv("CHAT_HISTORY_GRAPH", "GraphRAGChatHistoryV2")
         if not _GRAPH_NAME.fullmatch(graph_name):
             raise ValueError("CHAT_HISTORY_GRAPH is not a valid TigerGraph name")
 
@@ -92,30 +113,62 @@ class HistorySettings:
 
         return cls(
             graph_name=graph_name,
-            runtime_token=os.getenv("CHAT_HISTORY_TG_TOKEN", ""),
-            runtime_username=os.getenv("CHAT_HISTORY_TG_USERNAME", ""),
-            runtime_password=os.getenv("CHAT_HISTORY_TG_PASSWORD", ""),
-            retention_days=_positive_int("CHAT_HISTORY_RETENTION_DAYS", 30),
+            trace_retention_days=_positive_int("CHAT_HISTORY_TRACE_RETENTION_DAYS", 30),
+            conversation_retention_days=_positive_int(
+                "CHAT_HISTORY_CONVERSATION_RETENTION_DAYS", 90
+            ),
             default_page_size=default_page,
             max_page_size=max_page,
             agent_page_size=min(
-                _positive_int("CHAT_HISTORY_AGENT_PAGE_SIZE", 20), max_page
+                _positive_int("CHAT_HISTORY_AGENT_PAGE_SIZE", 10), 10, max_page
+            ),
+            context_max_turns=_positive_int("CHAT_HISTORY_CONTEXT_MAX_TURNS", 12),
+            context_token_budget=_positive_int(
+                "CHAT_HISTORY_CONTEXT_TOKEN_BUDGET", 4096
+            ),
+            context_window_fraction_percent=min(
+                _positive_int("CHAT_HISTORY_CONTEXT_WINDOW_PERCENT", 20),
+                100,
+            ),
+            model_context_window=_positive_int(
+                "CHAT_HISTORY_MODEL_CONTEXT_WINDOW", 128_000
+            ),
+            history_tool_max_calls=_positive_int("CHAT_HISTORY_TOOL_MAX_CALLS", 3),
+            history_tool_max_messages=_positive_int(
+                "CHAT_HISTORY_TOOL_MAX_MESSAGES", 20
+            ),
+            history_tool_token_budget=_positive_int(
+                "CHAT_HISTORY_TOOL_TOKEN_BUDGET", 2_000
+            ),
+            search_max_bytes=_positive_int("CHAT_HISTORY_SEARCH_MAX_BYTES", 256),
+            search_max_terms=min(_positive_int("CHAT_HISTORY_SEARCH_MAX_TERMS", 8), 8),
+            search_max_index_terms=min(
+                _positive_int("CHAT_HISTORY_SEARCH_MAX_INDEX_TERMS", 128),
+                128,
+            ),
+            search_candidate_cap=min(
+                _positive_int("CHAT_HISTORY_SEARCH_CANDIDATE_CAP", 500),
+                500,
+            ),
+            search_timeout_seconds=min(
+                _positive_int("CHAT_HISTORY_SEARCH_TIMEOUT_SECONDS", 2),
+                2,
+            ),
+            maintenance_batch_size=min(
+                _positive_int("CHAT_HISTORY_MAINTENANCE_BATCH_SIZE", 500),
+                500,
             ),
             max_message_bytes=_positive_int(
                 "CHAT_HISTORY_MAX_MESSAGE_BYTES", 256 * 1024
             ),
-            max_trace_bytes=_positive_int(
-                "CHAT_HISTORY_MAX_TRACE_BYTES", 512 * 1024
-            ),
+            max_trace_bytes=_positive_int("CHAT_HISTORY_MAX_TRACE_BYTES", 512 * 1024),
             max_step_summary_bytes=_positive_int(
                 "CHAT_HISTORY_MAX_STEP_SUMMARY_BYTES", 16 * 1024
             ),
             max_trace_steps=_positive_int("CHAT_HISTORY_MAX_TRACE_STEPS", 100),
             worker_count=_positive_int("CHAT_HISTORY_WORKERS", 8),
             timeout_seconds=_positive_int("CHAT_HISTORY_TIMEOUT_SECONDS", 10),
-            transient_attempts=_positive_int(
-                "CHAT_HISTORY_TRANSIENT_ATTEMPTS", 2
-            ),
+            transient_attempts=_positive_int("CHAT_HISTORY_TRANSIENT_ATTEMPTS", 2),
         )
 
     def clamp_page_size(self, value: int | None, *, agent: bool = False) -> int:
@@ -124,3 +177,15 @@ class HistorySettings:
         if value is None:
             return default
         return max(1, min(int(value), maximum))
+
+    @property
+    def retention_days(self) -> int:
+        """Backward-compatible alias for trace retention."""
+        return self.trace_retention_days
+
+    @property
+    def effective_context_token_budget(self) -> int:
+        model_share = (
+            self.model_context_window * self.context_window_fraction_percent // 100
+        )
+        return min(self.context_token_budget, model_share)

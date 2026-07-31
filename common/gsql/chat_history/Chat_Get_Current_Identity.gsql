@@ -1,0 +1,8 @@
+CREATE OR REPLACE DISTRIBUTED QUERY Chat_Get_Current_Identity()
+FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@visible;
+    users = {ChatUser.*};
+    identity = SELECT u FROM users:u ACCUM @@visible += 1 LIMIT 2;
+    PRINT identity AS identity;
+    PRINT @@visible AS visible_identity_count;
+}

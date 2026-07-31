@@ -1,27 +1,24 @@
 CREATE OR REPLACE DISTRIBUTED QUERY Chat_Update_My_Feedback(
-    STRING principal_id,
     STRING graph_name,
     STRING conversation_id,
     STRING message_id,
     INT feedback,
     STRING comment,
     UINT event_time
-) FOR GRAPH GraphRAGChatHistory SYNTAX v2 {
+) FOR GRAPH GraphRAGChatHistoryV2 SYNTAX v2 {
+    SumAccum<INT> @@identity_count;
     SumAccum<INT> @@updated;
-    owner_seed = {ChatUser.*};
+    users = {ChatUser.*};
+    identity = SELECT u FROM users:u ACCUM @@identity_count += 1 LIMIT 2;
     messages = SELECT m
-        FROM owner_seed:u -(OWNS_CONVERSATION>:e1)- ChatConversation:c
+        FROM identity:u -(OWNS_CONVERSATION>:e1)- ChatConversation:c
              -(HAS_MESSAGE>:e2)- ChatMessage:m
-        WHERE u.user_id == principal_id
+        WHERE @@identity_count == 1
           AND c.conversation_id == conversation_id
           AND c.graph_name == graph_name
-          AND c.status != "deleted"
-          AND m.message_id == message_id
-          AND m.role == "system"
+          AND m.message_id == message_id AND m.role == "system"
         POST-ACCUM
-          m.feedback = feedback,
-          m.comment = comment,
-          m.updated_at = event_time,
-          @@updated += 1;
+          m.feedback = feedback, m.comment = comment,
+          m.updated_at = event_time, @@updated += 1;
     PRINT @@updated AS updated;
 }
